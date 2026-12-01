@@ -107,6 +107,7 @@ class Recipe:
     require_balance: bool = False
     steps: list[Step] = field(default_factory=lambda: [Step()])
     desired_flow_ml_min: float = 0.0
+    simulation_only: bool = False
 
     def validate(self) -> None:
         self.name = text(self.name, "Recipe name")
@@ -116,6 +117,8 @@ class Recipe:
             raise ValueError("Description contains invalid text or is too long; shorten the notes")
         if type(self.hardware_approved) is not bool or type(self.require_balance) is not bool:
             raise ValueError("Approval and balance requirement must be booleans")
+        if type(self.simulation_only) is not bool:
+            raise ValueError("Demo mode requirement must be a boolean")
         integer(self.repeat, "Repeat count", 1, 100)
         self.sample_interval_s = number(self.sample_interval_s, "Recording interval", 0.1, 3600)
         self.desired_flow_ml_min = number(self.desired_flow_ml_min, "Desired flow (mL/min)", 0, 1_000_000)
@@ -136,14 +139,21 @@ class Recipe:
     def uses_flow_control(self) -> bool:
         return any(step.flow_target_ml_min is not None for step in self.steps)
 
+    @property
+    def flow_only(self) -> bool:
+        return all(step.flow_target_ml_min is not None for step in self.steps)
+
     def to_dict(self) -> dict:
         self.validate()
-        return {"schema_version": 1, "name": self.name, "description": self.description,
+        data = {"schema_version": 1, "name": self.name, "description": self.description,
                 "hardware_approved": self.hardware_approved, "repeat": self.repeat,
                 "sample_interval_s": self.sample_interval_s,
                 "require_balance": self.require_balance,
                 "desired_flow_ml_min": self.desired_flow_ml_min,
                 "steps": [s.to_dict() for s in self.steps]}
+        if self.simulation_only:
+            data["simulation_only"] = True
+        return data
 
     def to_wire_dict(self) -> dict:
         """Keep the desktop comparison target out of firmware output commands."""
@@ -162,6 +172,6 @@ class Recipe:
                      data.get("hardware_approved", False), data.get("repeat", 1),
                      data.get("sample_interval_s", 1.0), data.get("require_balance", False),
                      [Step.from_dict(s) for s in steps],
-                     data.get("desired_flow_ml_min", 0.0))
+                     data.get("desired_flow_ml_min", 0.0), data.get("simulation_only", False))
         result.validate()
         return result

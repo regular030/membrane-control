@@ -14,6 +14,7 @@ SENSOR_STATUS_CODES = frozenset(("simulated", "not_configured", "profile_locked"
 MANUAL_VALVE_IDS = (1, 2, 3, 4, 5, 7)
 MANUAL_VALVE_BITS = (0, 1, 2, 3, 5, 6)
 LAB_PUMP_VALVES = (True, False, True, False, False, False, False)
+LAB_RIG_PROFILE_ID = "lab_rig_ads1115"
 
 
 def checked_manual_pump_profile(packet: dict) -> dict | None:
@@ -24,7 +25,8 @@ def checked_manual_pump_profile(packet: dict) -> dict | None:
         return None
     maximum = profile.get("max_percent")
     valves = profile.get("valves")
-    if (type(maximum) not in (int, float) or not 0.1 <= maximum <= 50
+    permitted_maximum = 100 if packet.get("profile_id") == LAB_RIG_PROFILE_ID else 50
+    if (type(maximum) not in (int, float) or not 0.1 <= maximum <= permitted_maximum
             or type(valves) is not list or any(type(value) is not bool for value in valves)
             or tuple(valves) != LAB_PUMP_VALVES):
         return None
@@ -75,6 +77,8 @@ def checked_valve_control(packet: dict) -> dict:
 def checked_controller_diagnostics(packet: dict) -> dict:
     """Copy only bounded, known optional HELLO fields."""
     result = {}
+    if packet.get("profile_id") == LAB_RIG_PROFILE_ID:
+        result["profile_id"] = LAB_RIG_PROFILE_ID
     pump_profile = checked_manual_pump_profile(packet)
     if pump_profile is not None:
         result["manual_pump_profile"] = pump_profile

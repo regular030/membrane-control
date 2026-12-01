@@ -62,6 +62,7 @@ struct BoardConfig {
   AnalogConfig pressure;
   AnalogConfig flow;
   AnalogConfig pumpFeedback;
+  bool extendedFlowZeroRangeVerified = false;  // Applies only to this board's flow input.
   double pressureLimitPsi = NAN;
   uint32_t sensorMaxAgeMs = 1000;
   uint32_t pressureStartupMs = 0;  // Optional bounded manual start below the native ADC range.
@@ -81,14 +82,20 @@ inline bool usesNativeAdc(AnalogSource source) {
   return source == AnalogSource::NativeAdc1 || source == AnalogSource::NativeAdc2;
 }
 
-inline bool calibrationValid(const AnalogConfig& input) {
+inline bool usesExtendedFlowZeroRange(const BoardConfig& board, const AnalogConfig& input) {
+  return board.verifiedBoardConfig && board.safeProfileVerified && board.extendedFlowZeroRangeVerified &&
+         &input == &board.flow;
+}
+
+inline bool calibrationValid(const AnalogConfig& input, bool extendedFlowZeroRange = false) {
   // On classic ESP32 the recommended 2.5 dB ADC range is 0.100–1.250 V.
   const bool nativeRangeValid = !usesNativeAdc(input.source) ||
       input.nativeAdcAttenuation == NativeAdcAttenuation::Db11 ||
       (input.nativeAdcAttenuation == NativeAdcAttenuation::Db2_5 &&
        input.minPinVolts >= 0.100 && input.maxPinVolts <= 1.250);
   const double zeroTolerance = input.adsZeroToleranceVolts;
-  const bool adsZeroValid = std::isfinite(zeroTolerance) && zeroTolerance >= 0 && zeroTolerance <= 0.006 &&
+  const double maximumZeroTolerance = extendedFlowZeroRange ? 0.100 : 0.006;
+  const bool adsZeroValid = std::isfinite(zeroTolerance) && zeroTolerance >= 0 && zeroTolerance <= maximumZeroTolerance &&
       (zeroTolerance == 0 ||
        (input.source == AnalogSource::Ads1115 && input.minPinVolts == 0 &&
         input.unitsPerVolt > 0 && std::isfinite(input.offset) && input.offset <= 0 &&
@@ -100,6 +107,10 @@ inline bool calibrationValid(const AnalogConfig& input) {
          input.maxPinVolts <= 3.3 && input.maxPinVolts > input.minPinVolts &&
          std::isfinite(input.minValue) && std::isfinite(input.maxValue) &&
          input.maxValue > input.minValue;
+}
+
+inline bool calibrationValid(const BoardConfig& board, const AnalogConfig& input) {
+  return calibrationValid(input, usesExtendedFlowZeroRange(board, input));
 }
 
 inline bool boardUsesAds(const BoardConfig& config) {
@@ -219,7 +230,7 @@ inline const char* validateBoardConfig(const BoardConfig& config) {
     if (input->nativeAdc2Pulldown && input->source != AnalogSource::NativeAdc2)
       return "internal pull-down requires a native ADC2 input";
     if (input->source == AnalogSource::Disabled) continue;
-    if (!calibrationValid(*input)) return "sensor calibration or protected pin voltage range invalid";
+    if (!calibrationValid(config, *input)) return "sensor calibration or protected pin voltage range invalid";
     if (input->source == AnalogSource::NativeAdc1) {
       if (input->pin < 32 || input->pin > 39 || used[input->pin]) return "ADC1 pin invalid or conflicting";
       used[input->pin] = true;
@@ -258,11 +269,12 @@ inline uint16_t shiftLevels(const BoardConfig& config, const Outputs& outputs) {
   return levels;
 }
 
-inline Reading calibratedReading(const AnalogConfig& config, double pinVolts, uint32_t now) {
+inline Reading calibratedReading(const AnalogConfig& config, double pinVolts, uint32_t now,
+                                 bool extendedFlowZeroRange = false) {
   Reading reading;
   reading.acquiredMs = now;
   reading.value = pinVolts * config.unitsPerVolt + config.offset;
-  const bool validCalibration = calibrationValid(config);
+  const bool validCalibration = calibrationValid(config, extendedFlowZeroRange);
   const bool adsZero = validCalibration && config.adsZeroToleranceVolts > 0;
   const double minimumPinVolts = adsZero ? -config.adsZeroToleranceVolts : config.minPinVolts;
   // A real completed ADS conversion can have a slightly negative ground code.
@@ -274,6 +286,10 @@ inline Reading calibratedReading(const AnalogConfig& config, double pinVolts, ui
                   reading.value >= config.minValue && reading.value <= config.maxValue;
   if (config.rejectRails && (pinVolts <= 0.001 || pinVolts >= 3.299)) reading.valid = false;
   return reading;
+}
+
+inline Reading calibratedReading(const BoardConfig& board, const AnalogConfig& input, double pinVolts, uint32_t now) {
+  return calibratedReading(input, pinVolts, now, usesExtendedFlowZeroRange(board, input));
 }
 
 }  // namespace basu

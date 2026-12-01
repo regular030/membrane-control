@@ -13,8 +13,8 @@ from pathlib import Path
 import time
 from typing import Any
 
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
-from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
@@ -633,6 +633,8 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.save_as_button)
         bottom.addWidget(self.import_button)
         bottom.addWidget(_button("Export JSON", self._export_recipe))
+        bottom.addWidget(_button("Open presets folder", self._open_presets_folder))
+        bottom.addWidget(_button("Refresh presets", self._load_presets))
         bottom.addStretch()
         layout.addLayout(bottom)
         self._add_tab(page, "Sequence editor")
@@ -832,7 +834,7 @@ class MainWindow(QMainWindow):
         mode_layout = QVBoxLayout(modes)
         for text in ("Computer simulation: start the app with --demo for generated readings without the rig.",
                      "Connected board test, also called dry run: a connected ESP32 generates test readings. Its test program keeps the valves and pump off. A connected scale may still provide real weights.",
-                     "Real equipment: the controller must report that equipment setup is approved. A trained operator must also review the sequence and check the pressure and required scale readings. The sequence review box alone cannot enable real equipment."):
+                     "Real equipment requires commissioned firmware, live sensor readings, and a scale reading when the sequence calls for one."):
             mode_layout.addWidget(_label(text, "", True))
         layout.addWidget(modes)
         equipment = QGroupBox("When you are ready to connect the rig")
@@ -925,8 +927,19 @@ class MainWindow(QMainWindow):
                 old_index = self.preset_combo.findData(previous)
                 if old_index >= 0:
                     self.preset_combo.setCurrentIndex(old_index)
+                elif self._editor_recipe is not None:
+                    self._show_recipe_in_dropdown(self._editor_recipe)
         except Exception as exc:
             self.statusBar().showMessage(f"Presets unavailable: {exc}")
+
+    def _open_presets_folder(self):
+        def open_folder():
+            directory = self.controller.presets_dir
+            directory.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory.resolve()))):
+                raise OSError(f"Could not open {directory}")
+
+        self._action(open_folder)
 
     def _select_preset(self, index: int):
         if self._updating or index < 0:
@@ -995,16 +1008,16 @@ class MainWindow(QMainWindow):
             flow.setSingleStep(0.5)
             flow.setAccessibleName(f"Step {row + 1} flow target millilitres per minute")
             target = step.get("flow_target_ml_min")
-            if target is None:
-                pump = step["pump_percent"]
+            pump = step.get("pump_percent", 0)
+            if target is None and pump > 0:
                 flow.setProperty("legacyPumpPercent", pump)
                 flow.setRange(-0.01, MAX_FLOW_TARGET_ML_MIN)
-                flow.setSpecialValueText(f"Legacy {pump:g}%")
-                flow.setToolTip("Enter a flow target to replace the saved fixed pump percentage.")
+                flow.setSpecialValueText("Set target")
+                flow.setToolTip("Enter a flow target in mL/min for this older step.")
                 flow.setValue(flow.minimum())
             else:
                 flow.setRange(0, MAX_FLOW_TARGET_ML_MIN)
-                flow.setValue(target)
+                flow.setValue(target or 0)
             flow.valueChanged.connect(lambda _: self.recipe_approved.setChecked(False))
             self.steps_table.setCellWidget(row, 9, flow)
         self._update_editor_duration()
@@ -1029,6 +1042,10 @@ class MainWindow(QMainWindow):
         return rows
 
     def _collect_recipe(self) -> Recipe:
+        steps = self._step_data()
+        for step in steps:
+            if "pump_percent" in step:
+                raise ValueError(f"Enter a flow target for {step['name']}.")
         recipe = Recipe.from_dict({
             "schema_version": 1,
             "name": self.recipe_name.text().strip(),
@@ -1038,7 +1055,8 @@ class MainWindow(QMainWindow):
             "sample_interval_s": self.sample_spin.value(),
             "require_balance": self.recipe_balance.isChecked(),
             "desired_flow_ml_min": self.desired_flow_spin.value(),
-            "steps": self._step_data(),
+            "steps": steps,
+            "simulation_only": bool(getattr(self._editor_recipe, "simulation_only", False)),
         })
         errors = recipe.validate()
         if isinstance(errors, (list, tuple)) and errors:
@@ -1114,7 +1132,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Check the sequence", str(exc))
             return
         safe_name = "".join(c for c in recipe.name if c.isalnum() or c in " -_").strip() or "recipe"
-        path, _ = QFileDialog.getSaveFileName(self, "Export recipe", f"{safe_name}.json", "Recipe JSON (*.json)")
+        default_path = self.controller.presets_dir / f"{safe_name}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Export recipe", str(default_path), "Recipe JSON (*.json)")
         if path:
             if not path.lower().endswith(".json"):
                 path += ".json"
@@ -1127,7 +1146,7 @@ class MainWindow(QMainWindow):
         return False
 
     def _import_recipe(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import recipe", "", "Recipe JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Import recipe", str(self.controller.presets_dir), "Recipe JSON (*.json)")
         if not path:
             return
         def load():
@@ -1692,12 +1711,14 @@ class MainWindow(QMainWindow):
             return "Cannot start: no pressure reading. Have the pressure sensor and its wiring checked.", 2, "Open connections"
         if needs_balance and not balanced:
             return "Cannot start: this run needs scale readings. Connect the scale and check its settings.", 2, "Open connections"
-        if not simulation and not self.recipe_approved.isChecked():
-            return "Cannot start: a trained operator must review this sequence for the rig.", 1, "Review sequence"
         try:
             recipe = self._collect_recipe()
         except (ValueError, TypeError) as error:
             return "Check the sequence before starting: " + str(error), 1, "Review sequence"
+        if not simulation and recipe.simulation_only:
+            return "Choose a rig preset. This sequence runs in Demo mode.", 1, "Open sequence editor"
+        if not simulation and self.controller.requires_sequence_review(recipe) and not recipe.hardware_approved:
+            return "This controller requires sequence approval.", 1, "Review sequence"
         if error := self.controller.flow_control_start_error(recipe):
             return error, 2, "Open connections"
         return "Ready to start. Start run uses the settings shown in Sequence editor.", None, ""
@@ -1839,7 +1860,10 @@ class MainWindow(QMainWindow):
             needs_balance = self.recipe_balance.isChecked() or bool(self.controller.settings.get("require_balance", False))
             last_telemetry = getattr(self.controller, "last_telemetry", None)
             fresh = last_telemetry is not None and self.controller.clock() - last_telemetry <= 2 if hasattr(self.controller, "clock") else connected
-            ready = connected and fresh and (simulation or (verified and self.recipe_approved.isChecked() and snap.get("pressure_psi") is not None)) and (balanced or not needs_balance)
+            show_review = not simulation and self.controller.requires_sequence_review()
+            self.recipe_approved.setVisible(show_review)
+            self.recipe_approval_note.setVisible(show_review)
+            ready = connected and fresh and (simulation or (verified and snap.get("pressure_psi") is not None)) and (balanced or not needs_balance)
             next_text, next_index, next_button = self._readiness(snap, operating=operating, fault=fault,
                 connected=connected, fresh=fresh, simulation=simulation, desktop_simulation=desktop_simulation,
                 verified=verified, balanced=balanced, needs_balance=needs_balance)
@@ -2089,7 +2113,8 @@ class MainWindow(QMainWindow):
             elif simulation:
                 hardware_text = "Connected board test: the ESP32 will not move the real valves or pump."
             elif verified:
-                hardware_text = "Equipment setup: approved by the controller. A trained operator must also review the sequence."
+                hardware_text = ("Equipment setup approved by the controller. Sequence steps use flow targets."
+                                 if not show_review else "Equipment setup approved. This controller requires sequence approval.")
             elif snap.get('valve_control_ready'):
                 if all(sensor_inputs.get(key, {}).get("source") == "disabled" for key in ("pressure", "flow")):
                     hardware_text = ("Manual valves are ready. Open Sensor setup to check live input voltages. "

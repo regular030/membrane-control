@@ -167,17 +167,21 @@ def test_old_firmware_without_diagnostics_keeps_existing_connection_behavior(app
     assert controller.local_fault is None
 
 
-def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(app):
+@pytest.mark.parametrize("profile_id,maximum,limit_error", [
+    (None, 50, "at most 50%"),
+    ("lab_rig_ads1115", 100, "between 0 and 100"),
+])
+def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(app, profile_id, maximum, limit_error):
     controller, clock = app
     valves = [True, False, True, False, False, False, False]
-    profile = {"max_percent": 50, "valves": valves}
-    hello(controller, clock, hardware_verified=True, manual_pump_profile=profile)
+    profile = {"max_percent": maximum, "valves": valves}
+    hello(controller, clock, hardware_verified=True, manual_pump_profile=profile, profile_id=profile_id)
     telemetry(controller, clock, hardware_verified=True, pressure_psi=0)
     assert controller.snapshot["manual_pump_profile"] == profile
     assert not controller.recipe.hardware_approved
 
-    with pytest.raises(ValueError, match="at most 50%"):
-        controller.set_manual(valves, 51)
+    with pytest.raises(ValueError, match=limit_error):
+        controller.set_manual(valves, maximum + 1)
     with pytest.raises(ValueError, match="V1 and V3"):
         controller.set_manual([False] * 7, 35)
 
@@ -193,11 +197,12 @@ def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(ap
         controller.set_manual(valves, 35)
 
     controller.snapshot["pressure_psi"] = 0
-    controller.set_manual(valves, 50)
+    controller.set_manual(valves, maximum)
     assert controller.driver.sent[-1]["cmd"] == "manual"
     assert controller.driver.sent[-1]["valves"] == valves
-    assert controller.driver.sent[-1]["pump_percent"] == 50
+    assert controller.driver.sent[-1]["pump_percent"] == maximum
     controller.disconnect_controller(request_stop=False)
+    assert controller.snapshot["profile_id"] is None
     assert controller.snapshot["manual_pump_profile"] is None
 
 
@@ -269,17 +274,18 @@ def test_startup_phase_does_not_override_valid_overpressure(app):
     assert controller.local_fault == "Desktop pressure limit exceeded"
 
 
-@pytest.mark.parametrize("verified,maximum,valves", [
-    (False, 50, [True, False, True, False, False, False, False]),
-    (True, 51, [True, False, True, False, False, False, False]),
-    (True, True, [True, False, True, False, False, False, False]),
-    (True, float("nan"), [True, False, True, False, False, False, False]),
-    (True, 50, [1, False, True, False, False, False, False]),
-    (True, 50, [True, False, True, False, False, False, True]),
+@pytest.mark.parametrize("verified,profile_id,maximum,valves", [
+    (False, None, 50, [True, False, True, False, False, False, False]),
+    (True, None, 51, [True, False, True, False, False, False, False]),
+    (True, None, True, [True, False, True, False, False, False, False]),
+    (True, None, float("nan"), [True, False, True, False, False, False, False]),
+    (True, None, 50, [1, False, True, False, False, False, False]),
+    (True, None, 50, [True, False, True, False, False, False, True]),
+    (True, "lab_rig_ads1115", 101, [True, False, True, False, False, False, False]),
 ])
-def test_unverified_or_invalid_manual_pump_profile_cannot_bypass_recipe(app, verified, maximum, valves):
+def test_unverified_or_invalid_manual_pump_profile_cannot_bypass_recipe(app, verified, profile_id, maximum, valves):
     controller, clock = app
-    hello(controller, clock, hardware_verified=verified,
+    hello(controller, clock, hardware_verified=verified, profile_id=profile_id,
           manual_pump_profile={"max_percent": maximum, "valves": valves})
     telemetry(controller, clock, hardware_verified=verified, pressure_psi=0)
     assert controller.snapshot["manual_pump_profile"] is None

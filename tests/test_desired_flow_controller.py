@@ -31,6 +31,41 @@ def sequence(target=125.5):
                   steps=[Step("Observe", 10, (True,) + (False,) * 6, 17)])
 
 
+def test_commissioned_flow_sequence_needs_live_sensor_but_no_review(app, monkeypatch):
+    controller, clock = app
+    controller.set_simulation(False)
+    recipe = copy.deepcopy(controller.presets["CWF water test"])
+    recipe.hardware_approved = False
+    controller.load_recipe(recipe)
+    controller.device.update(flow_control=True, commissioned_flow_sequences=True)
+    controller.snapshot.update(controller_connected=True, simulation=False,
+                               hardware_verified=True, pressure_psi=0, flow_ml_min=None)
+    controller.last_telemetry = clock()
+    requested = []
+    monkeypatch.setattr(controller, "_request", lambda command, **data: requested.append((command, data)))
+    with pytest.raises(ValueError, match="live reading from the flow sensor"):
+        controller.start_run()
+    assert requested == []
+    controller.snapshot["flow_ml_min"] = 0.0
+    controller.start_run()
+    assert requested == [("load_recipe", {"recipe": recipe.to_wire_dict()})]
+
+
+def test_commissioned_capability_does_not_enable_demo_or_fixed_speed(app):
+    controller, clock = app
+    controller.set_simulation(False)
+    controller.device.update(flow_control=True, commissioned_flow_sequences=True)
+    controller.snapshot.update(controller_connected=True, simulation=False,
+                               hardware_verified=True, pressure_psi=0, flow_ml_min=0)
+    controller.last_telemetry = clock()
+    controller.load_recipe(controller.presets["CWF demo"])
+    with pytest.raises(ValueError, match="Demo mode"):
+        controller.start_run()
+    controller.load_recipe(sequence())
+    with pytest.raises(ValueError, match="approved recipe"):
+        controller.start_run()
+
+
 def test_desired_flow_snapshot_and_saved_recipe_use_loaded_copy(app, tmp_path):
     controller, _ = app
     assert controller.snapshot["desired_flow_ml_min"] == controller.recipe.desired_flow_ml_min == 0

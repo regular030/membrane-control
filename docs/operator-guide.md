@@ -93,13 +93,24 @@ then click **Start pump** or **Apply speed**. The estimate uses the measured
 
   In **Sequence editor**, enter a **Flow target (mL/min)** for each step. The
   updated controller uses the calibrated A1 flow sensor to adjust output toward
-  the target within ±0.5 mL/min. After a speed change, it waits 1.5 seconds
-  before making another adjustment. A positive step holds its timer until the
+  the target within ±0.5 mL/min. The first approach can add up to four
+  percentage points of pump command every 1.5 seconds. Once flow reaches or
+  crosses the band, the controller makes smaller corrections toward the target.
+  A positive step holds its timer until the
   measured flow stays in range for three seconds, then continues adjusting
-  throughout the timed hold. A target that cannot settle within two minutes
-  stops the sequence. Enter 0 for a pump-off step. Older steps show their saved
-  fixed pump percentage until you enter a flow target. Review the sequence for
-  the rig before starting.
+  throughout the timed hold. The rig has 40 seconds from RUN to establish
+  measurable flow and four minutes from step entry to settle on the target.
+  Enter 0 for a pump-off step. For an older powered step,
+  enter its intended flow target before starting. The commissioned lab firmware
+  runs flow-only sequences with the verified valve path and fresh sensor data.
+  Presets labeled Demo run with simulated devices.
+
+  Fresh A1 readings from −0.100 V to 0 V display as 0 mL/min on the lab rig.
+  The raw voltage remains visible for diagnosis.
+
+  Use **Open presets folder** in the Sequence editor to find the JSON presets.
+  The Sequence Flow launcher uses the project's `presets` folder. After copying
+  a JSON preset there, click **Refresh presets** to update the menu.
 
 Enter **Desired flow (mL/min)** on Dashboard and click **Apply target**. This
   sets the chart reference for fixed-speed steps. The same reference is

@@ -99,10 +99,12 @@ def _pump_motion_fields(packet):
 
 
 class AppController:
-    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True):
+    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True, presets_dir=None):
         self.clock = clock
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.presets_dir = Path(presets_dir).resolve() if presets_dir is not None else self.data_dir / "presets"
+        self.presets_dir.mkdir(parents=True, exist_ok=True)
         self.store = RunStore(self.data_dir)
         self.settings = dict(DEFAULT_SETTINGS)
         self.log = deque(maxlen=100)
@@ -118,7 +120,10 @@ class AppController:
             except (ValueError, TypeError, OSError):
                 self.log.append("Saved settings could not be read; using documented defaults")
         self.presets = built_in_recipes()
-        self.recipe = copy.deepcopy(next(iter(self.presets.values())))
+        default_recipe = next(iter(self.presets.values()))
+        if not simulation:
+            default_recipe = self.list_presets().get("CWF water test", default_recipe)
+        self.recipe = copy.deepcopy(default_recipe)
         self.driver = None
         self.balance = None
         self.adc_monitor = Ads1115Monitor(clock=self.clock)
@@ -159,7 +164,7 @@ class AppController:
             "balance_polling": False, "balance_reconnecting": False,
             "balance_status": "Not connected", "hardware_verified": False,
             "controller_mode": None, "hardware_status": None, "sensor_inputs": {}, "sensor_status": {},
-            "manual_pump_profile": None, "pressure_startup": None,
+            "profile_id": None, "manual_pump_profile": None, "pressure_startup": None,
             **EMPTY_ADC_VOLTAGES, **EMPTY_ADC_PIN_VOLTS,
             "live_sensor_voltages": {}, "live_sensor_zero": {},
             "adc_monitor": self.adc_monitor.snapshot(),
@@ -245,14 +250,19 @@ class AppController:
 
     def list_presets(self):
         recipes = copy.deepcopy(self.presets)
-        custom_directory = self.data_dir / "presets"
-        if custom_directory.exists():
-            for path in sorted(custom_directory.glob("*.json"))[:100]:
+        directories = dict.fromkeys(((self.data_dir / "presets").resolve(), self.presets_dir.resolve()))
+        for directory in directories:
+            revisions = {}
+            for path in sorted(directory.glob("*.json"))[:100]:
                 try:
                     recipe = read_recipe(path)
-                    recipes[recipe.name] = recipe
+                    modified = path.stat().st_mtime_ns
                 except (ValueError, OSError):
                     continue
+                # A folder may hold both an exported copy and a saved preset.
+                if modified >= revisions.get(recipe.name, -1):
+                    revisions[recipe.name] = modified
+                    recipes[recipe.name] = recipe
         return recipes
 
     def load_recipe(self, recipe):
@@ -274,10 +284,11 @@ class AppController:
 
     def save_recipe(self, path, recipe):
         write_recipe(path, recipe)
-        # Keep a separate copy available in the preset dropdown next launch.
-        import hashlib
-        key = hashlib.sha256(recipe.name.encode()).hexdigest()[:16]
-        write_recipe(self.data_dir / "presets" / (key + ".json"), recipe)
+        if Path(path).parent.resolve() != self.presets_dir.resolve():
+            # Keep outside exports available in the preset dropdown next launch.
+            import hashlib
+            key = hashlib.sha256(recipe.name.encode()).hexdigest()[:16]
+            write_recipe(self.presets_dir / (key + ".json"), recipe)
 
     def load_recipe_file(self, path):
         return read_recipe(path)
@@ -411,7 +422,7 @@ class AppController:
         self._set_step_flow_target(None)
         self.snapshot.update(EMPTY_PUMP_MOTION, **EMPTY_ADC_VOLTAGES, **EMPTY_ADC_PIN_VOLTS)
         self.snapshot.update(controller_mode=None, hardware_status=None, sensor_inputs={}, sensor_status={},
-            manual_pump_profile=None, pressure_startup=None,
+            profile_id=None, manual_pump_profile=None, pressure_startup=None,
             valve_control_ready=False, manual_valve_count=0, manual_valve_ids=[], valve_bits=[],
             valve_control_status="Valve-only controls unavailable", sensor_test_available=False,
             sensor_test_voltages={}, sensor_test_status="", live_sensor_voltages={}, live_sensor_zero={})
@@ -633,11 +644,18 @@ class AppController:
         if not self.snapshot["simulation"]:
             regulated_steps = [step for step in recipe.steps if (step.flow_target_ml_min or 0) > 0]
             if regulated_steps and self.snapshot["flow_ml_min"] is None:
+                raw = self.snapshot.get("flow_adc_v")
+                if raw is not None and self.snapshot["sensor_status"].get("flow") == "out_of_range":
+                    return f"Flow sensor A1 is out of range ({raw:.4f} V)."
                 return "Wait for a live reading from the flow sensor."
             profile = self.device.get("manual_pump_profile")
             if profile and any(list(step.valves) != profile["valves"] for step in regulated_steps):
                 return "Use the verified pump valve path for every positive flow target."
         return None
+
+    def requires_sequence_review(self, recipe=None):
+        return not (self.device.get("commissioned_flow_sequences") is True
+                    and (recipe is None or recipe.flow_only))
 
     def start_run(self):
         if self._active():
@@ -649,10 +667,14 @@ class AppController:
         if self.clock() - self.last_telemetry > 2:
             raise ValueError("Controller telemetry is stale")
         if not self.snapshot["simulation"]:
-            if not self.snapshot["hardware_verified"] or not self.recipe.hardware_approved:
-                raise ValueError("Physical operation requires verified firmware and an approved recipe")
+            if not self.snapshot["hardware_verified"]:
+                raise ValueError("Physical operation requires verified firmware")
             if self.snapshot["pressure_psi"] is None:
                 raise ValueError("Physical operation requires a valid pressure reading")
+            if self.recipe.simulation_only:
+                raise ValueError("This sequence is for Demo mode.")
+            if self.requires_sequence_review(self.recipe) and not self.recipe.hardware_approved:
+                raise ValueError("This controller requires an approved recipe")
         if error := self.flow_control_start_error(self.recipe):
             raise ValueError(error)
         if (self.recipe.require_balance or self.settings["require_balance"]) and not self.snapshot["balance_connected"]:
@@ -1022,8 +1044,8 @@ class AppController:
                 diagnostics.update(_adc_pin_volts(packet))
                 self.device = {key: value for key, value in packet.items()
                                if key not in ("controller_mode", "hardware_status", "sensor_inputs", "sensor_status",
-                                              "manual_pump_profile", "pressure_startup", "pump_pwm", *EMPTY_ADC_VOLTAGES,
-                                              *EMPTY_ADC_PIN_VOLTS,
+                                              "profile_id", "manual_pump_profile", "pressure_startup", "pump_pwm",
+                                              *EMPTY_ADC_VOLTAGES, *EMPTY_ADC_PIN_VOLTS,
                                               "valve_control_ready", "manual_valve_count", "manual_valve_ids",
                                               "valve_bits", "valve_control_status", "sensor_test_available")}
                 self.device.update(diagnostics)

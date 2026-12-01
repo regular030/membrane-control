@@ -45,7 +45,7 @@ inline const char* classifySensorStatus(const BoardConfig& board, const AnalogCo
   if (simulation) return "simulated";
   if (input.source == AnalogSource::Disabled) return "not_configured";
   if (!board.verifiedBoardConfig || !board.safeProfileVerified) return "profile_locked";
-  if (!calibrationValid(input)) return "uncalibrated";
+  if (!calibrationValid(board, input)) return "uncalibrated";
   if (!profileValidated) return "profile_locked";
   if (!hardwareReady || acquisition == SensorReadState::Unavailable) return "hardware_unavailable";
   if (acquisition == SensorReadState::Never) return "stale";
@@ -616,7 +616,7 @@ class Hardware {
   void recordAdsReading(std::size_t index, std::optional<double> volts, uint32_t now) {
     const auto configured = inputs();
     Reading& reading = *readings()[index];
-    reading = calibratedReading(*configured[index], volts.value_or(NAN), now);
+    reading = calibratedReading(config_, *configured[index], volts.value_or(NAN), now);
     sensorReadState_[index] = !volts ? SensorReadState::Unavailable :
         (reading.valid ? SensorReadState::Reading : SensorReadState::OutOfRange);
     adsPinVolts_[index] = volts && std::isfinite(*volts) && *volts >= -4.096 && *volts <= 3.3

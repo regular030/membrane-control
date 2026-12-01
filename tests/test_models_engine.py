@@ -40,11 +40,14 @@ def test_demo_presets_are_unapproved_and_valid():
     water_test = presets.pop("CWF water test")
     water_test.validate()
     assert water_test.hardware_approved
-    assert [step.pump_percent for step in water_test.steps] == [0, 25, 0, 0]
+    assert water_test.flow_only and not water_test.simulation_only
+    assert [step.flow_target_ml_min for step in water_test.steps] == [0, 50, 0, 0]
     assert set(presets) == {"CIP demo", "CWF demo", "Fouling demo"}
     for recipe in presets.values():
         recipe.validate()
         assert recipe.hardware_approved is False
+        assert recipe.flow_only and recipe.simulation_only
+        assert recipe.to_wire_dict()["simulation_only"] is True
 
 
 def test_step_repeat_boundaries_and_completion():

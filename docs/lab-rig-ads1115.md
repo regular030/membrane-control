@@ -39,8 +39,9 @@ drive's analog speed command, rather than a measurement of shaft rotation or
 delivered flow. Large negative inputs remain invalid engineering readings and
 are displayed as their actual ADC voltage.
 
-The confirmed manual pump profile retains a 50% maximum, V1 and V3 open with
-other valves off, and a 1500 ms converter settling delay before closing RUN.
+The lab operator confirmed the V1/V3 water circuit at full pump command. Manual
+and flow-controlled pumping can reach 100% with V1 and V3 open and all other
+valves off. The converter settles for 1500 ms before closing RUN.
 Stop opens RUN, sets pump speed to zero and turns all six valve outputs off.
 The pressure cutoff is 80 psi. ADS1115 reads near-zero pressure directly, so
 the former native-ADC startup timeout is not used.

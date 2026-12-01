@@ -101,6 +101,8 @@ inline const char* parseRecipe(JsonVariantConst value, Recipe& destination) {
     return "recipe name and description must be strings";
   if (!value["hardware_approved"].is<bool>() || !value["require_balance"].is<bool>())
     return "recipe approval and balance requirement must be booleans";
+  const auto simulationOnly = value["simulation_only"];
+  if (!simulationOnly.isUnbound() && !simulationOnly.is<bool>()) return "simulation_only must be a boolean";
   if (value["repeat"].is<bool>() || !value["repeat"].is<uint32_t>() || value["repeat"].as<uint32_t>() < 1 ||
       value["repeat"].as<uint32_t>() > 100) return "repeat must be an integer 1-100";
   if (!finiteJsonNumber(value["sample_interval_s"])) return "sample_interval_s must be a finite number";
@@ -112,6 +114,7 @@ inline const char* parseRecipe(JsonVariantConst value, Recipe& destination) {
   candidate.description = value["description"].as<const char*>();
   candidate.hardwareApproved = value["hardware_approved"].as<bool>();
   candidate.requireBalance = value["require_balance"].as<bool>();
+  candidate.simulationOnly = simulationOnly.as<bool>();
   candidate.repeat = value["repeat"].as<uint16_t>();
   candidate.sampleIntervalSeconds = value["sample_interval_s"].as<double>();
   candidate.stepCount = value["steps"].size();

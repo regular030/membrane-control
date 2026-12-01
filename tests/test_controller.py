@@ -171,6 +171,38 @@ def test_settings_and_custom_recipe_persist(app, tmp_path):
     assert json.loads((tmp_path / "settings.json").read_text())["membrane_area_m2"] == 0.02
 
 
+def test_project_presets_are_discovered_alongside_legacy_files(tmp_path):
+    data_dir = tmp_path / "operator"
+    presets_dir = tmp_path / "project" / "presets"
+    controller = AppController(data_dir, presets_dir=presets_dir)
+    try:
+        legacy_dir = data_dir / "presets"
+        legacy_dir.mkdir()
+        for name in ("Legacy recipe", "Shared recipe"):
+            legacy = Recipe(name=name, description="Legacy copy")
+            (legacy_dir / f"{name}.json").write_text(json.dumps(legacy.to_dict()), encoding="utf-8")
+        dropped = Recipe(name="Shared recipe", description="Project copy")
+        (presets_dir / "shared.json").write_text(json.dumps(dropped.to_dict()), encoding="utf-8")
+        (presets_dir / "broken.json").write_text("invalid JSON", encoding="utf-8")
+
+        found = controller.list_presets()
+        assert found["Shared recipe"].description == "Project copy"
+        assert found["Legacy recipe"].description == "Legacy copy"
+        assert "CWF demo" in found
+
+        local = Recipe(name="Local save")
+        controller.save_recipe(presets_dir / "local.json", local)
+        assert sorted(path.name for path in presets_dir.glob("*.json")) == ["broken.json", "local.json", "shared.json"]
+        assert "Local save" in controller.list_presets()
+
+        external = Recipe(name="Outside export")
+        controller.save_recipe(tmp_path / "outside.json", external)
+        assert "Outside export" in controller.list_presets()
+        assert (tmp_path / "outside.json").exists()
+    finally:
+        controller.close()
+
+
 def test_local_pressure_limit_latches(app):
     controller, clock = app
     controller.update_settings({"max_pressure_psi": 1})

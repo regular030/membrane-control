@@ -104,8 +104,66 @@ Recipe flowRecipe(const SafetyConfig& safety) {
   return recipe;
 }
 
+void test_commissioned_flow_sequences_skip_review_but_keep_physical_checks() {
+  auto safety = physicalFlowSafety();
+  auto recipe = flowRecipe(safety);
+  recipe.hardwareApproved = false;
+  Controller noncommissioned(safety);
+  TEST_ASSERT_FALSE(noncommissioned.commissionedFlowSequencesAvailable());
+  TEST_ASSERT_NULL(noncommissioned.load(recipe));
+  TEST_ASSERT_EQUAL_STRING("recipe is not hardware approved", noncommissioned.start(0));
+
+  safety.commissionedFlowSequences = true;
+  Controller controller(safety);
+  TEST_ASSERT_TRUE(controller.commissionedFlowSequencesAvailable());
+  TEST_ASSERT_NULL(controller.load(recipe));
+  TEST_ASSERT_EQUAL_STRING("pressure_invalid_or_stale", controller.start(0));
+  Measurements measurements;
+  measurements.pressure = {20, true, 0};
+  controller.setMeasurements(measurements);
+  TEST_ASSERT_EQUAL_STRING("flow_invalid_or_stale", controller.start(0));
+  measurements.flow = {0, true, 0};
+  controller.setMeasurements(measurements);
+  TEST_ASSERT_NULL(controller.start(0));
+  controller.stop();
+
+  auto mixed = recipe;
+  mixed.stepCount = 2;
+  mixed.steps[1].outputs = {*safety.pumpLimits.requiredValves, 2};
+  TEST_ASSERT_NULL(controller.load(mixed));
+  TEST_ASSERT_EQUAL_STRING("recipe is not hardware approved", controller.start(0));
+  mixed.steps[0].outputs = {*safety.pumpLimits.requiredValves, 2};
+  mixed.steps[0].flowTargetMlMin.reset();
+  TEST_ASSERT_NULL(controller.load(mixed));
+  TEST_ASSERT_EQUAL_STRING("recipe is not hardware approved", controller.start(0));
+
+  auto wrongPath = recipe;
+  wrongPath.steps[0].outputs.valves[2] = false;
+  TEST_ASSERT_EQUAL_STRING("pump_valve_path_mismatch", controller.load(wrongPath));
+  controller.setHardwareReady(false);
+  TEST_ASSERT_FALSE(controller.commissionedFlowSequencesAvailable());
+}
+
+void test_simulation_only_recipe_cannot_start_physical_flow() {
+  auto safety = physicalFlowSafety();
+  safety.commissionedFlowSequences = true;
+  auto recipe = flowRecipe(safety);
+  recipe.simulationOnly = true;
+  Controller physical(safety);
+  TEST_ASSERT_NULL(physical.load(recipe));
+  TEST_ASSERT_EQUAL_STRING("recipe is simulation only", physical.start(0));
+  TEST_ASSERT_TRUE(physical.outputs() == Outputs{});
+
+  safety.simulation = true;
+  Controller simulation(safety);
+  TEST_ASSERT_FALSE(simulation.commissionedFlowSequencesAvailable());
+  TEST_ASSERT_NULL(simulation.load(recipe));
+  TEST_ASSERT_NULL(simulation.start(0));
+}
+
 void test_flow_control_waits_for_run_and_uses_fresh_feedback_with_deadband() {
-  const auto safety = physicalFlowSafety();
+  auto safety = physicalFlowSafety();
+  safety.pumpLimits.maxPercent = 50;
   const auto recipe = flowRecipe(safety);
   Controller unsupported;
   TEST_ASSERT_EQUAL_STRING("flow_control_unavailable", unsupported.load(recipe));
@@ -142,7 +200,7 @@ void test_flow_control_waits_for_run_and_uses_fresh_feedback_with_deadband() {
   TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
   tick(now, 5);
   const double increased = controller.outputs().pumpPercent;
-  TEST_ASSERT_TRUE(increased > initial && increased - initial <= 1.0);
+  TEST_ASSERT_TRUE(increased - initial > 1.0 && increased - initial <= 4.0);
   TEST_ASSERT_TRUE(controller.takeFlowAdjustment());
   controller.tick(now);
   TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
@@ -166,37 +224,6 @@ void test_flow_control_waits_for_run_and_uses_fresh_feedback_with_deadband() {
   TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
 }
 
-void test_fresh_zero_flow_times_out_only_after_run_is_commanded() {
-  const auto safety = physicalFlowSafety();
-  Controller controller(safety);
-  TEST_ASSERT_NULL(controller.load(flowRecipe(safety)));
-  Measurements measurements;
-  auto giveZeroFlow = [&](uint32_t now) {
-    measurements.pressure = {20, true, now};
-    measurements.flow = {0, true, now};
-    controller.setMeasurements(measurements);
-    controller.heartbeat(now);
-  };
-  giveZeroFlow(0);
-  TEST_ASSERT_NULL(controller.start(0));
-  const uint32_t runAt = 1500;
-  giveZeroFlow(runAt);
-  controller.tick(runAt);
-  TEST_ASSERT_TRUE(controller.state() == State::Running);
-  controller.notePumpRunCommanded(runAt);
-  for (uint32_t elapsed = 1000; elapsed < kFlowNoResponseMs; elapsed += 1000) {
-    giveZeroFlow(runAt + elapsed);
-    controller.tick(runAt + elapsed);
-    TEST_ASSERT_TRUE(controller.state() == State::Running);
-    TEST_ASSERT_TRUE(controller.outputs().pumpPercent <= safety.pumpLimits.maxPercent);
-  }
-  giveZeroFlow(runAt + kFlowNoResponseMs);
-  controller.tick(runAt + kFlowNoResponseMs);
-  TEST_ASSERT_EQUAL_STRING("flow_not_responding", controller.fault().c_str());
-  TEST_ASSERT_TRUE(controller.outputs() == Outputs{});
-  TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
-}
-
 void tickWithFlow(Controller& controller, uint32_t now, double flow) {
   Measurements measurements;
   measurements.pressure = {20, true, now};
@@ -204,6 +231,78 @@ void tickWithFlow(Controller& controller, uint32_t now, double flow) {
   controller.setMeasurements(measurements);
   controller.heartbeat(now);
   controller.tick(now);
+}
+
+void test_first_flow_has_forty_seconds_after_run_is_commanded() {
+  const auto safety = physicalFlowSafety();
+  Controller controller(safety);
+  TEST_ASSERT_NULL(controller.load(flowRecipe(safety)));
+  tickWithFlow(controller, 0, 0);
+  TEST_ASSERT_NULL(controller.start(0));
+  const uint32_t runAt = 1500;
+  tickWithFlow(controller, runAt - 1, 10);  // Residual flow before RUN is not a pump response.
+  TEST_ASSERT_TRUE(controller.state() == State::Running);
+  controller.notePumpRunCommanded(runAt);
+  for (uint32_t elapsed = 1000; elapsed < 40000; elapsed += 1000) {
+    tickWithFlow(controller, runAt + elapsed, 0);
+    TEST_ASSERT_TRUE(controller.state() == State::Running);
+    TEST_ASSERT_TRUE(controller.outputs().pumpPercent <= safety.pumpLimits.maxPercent);
+  }
+  tickWithFlow(controller, runAt + 39999, 0);
+  TEST_ASSERT_TRUE(controller.state() == State::Running);
+  tickWithFlow(controller, runAt + 40000, 0);
+  TEST_ASSERT_EQUAL_STRING("flow_not_responding", controller.fault().c_str());
+  TEST_ASSERT_TRUE(controller.outputs() == Outputs{});
+  TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
+}
+
+void test_loss_after_a_flow_response_still_times_out_after_twenty_seconds() {
+  const auto safety = physicalFlowSafety();
+  Controller controller(safety);
+  TEST_ASSERT_NULL(controller.load(flowRecipe(safety)));
+  tickWithFlow(controller, 0, 0);
+  TEST_ASSERT_NULL(controller.start(0));
+  tickWithFlow(controller, 1500, 0);
+  controller.notePumpRunCommanded(1500);
+  const uint32_t responseAt = 2500;
+  tickWithFlow(controller, responseAt, 5);
+  for (uint32_t elapsed = 1000; elapsed < 20000; elapsed += 1000)
+    tickWithFlow(controller, responseAt + elapsed, 0);
+  tickWithFlow(controller, responseAt + 19999, 0);
+  TEST_ASSERT_TRUE(controller.state() == State::Running);
+  tickWithFlow(controller, responseAt + 20000, 0);
+  TEST_ASSERT_EQUAL_STRING("flow_not_responding", controller.fault().c_str());
+  TEST_ASSERT_TRUE(controller.outputs() == Outputs{});
+  TEST_ASSERT_FALSE(controller.takeFlowAdjustment());
+}
+
+void test_flow_startup_ramp_switches_to_cautious_trims_after_crossing_target() {
+  auto safety = physicalFlowSafety();
+  safety.pumpLimits.maxPercent = 50;
+  Controller controller(safety);
+  TEST_ASSERT_NULL(controller.load(flowRecipe(safety)));
+  tickWithFlow(controller, 0, 0);
+  TEST_ASSERT_NULL(controller.start(0));
+  uint32_t now = 1500;
+  tickWithFlow(controller, now, 0);
+  controller.notePumpRunCommanded(now);
+  const double initial = controller.outputs().pumpPercent;
+  tickWithFlow(controller, now += kFlowAdjustmentIntervalMs, 0);
+  TEST_ASSERT_TRUE(controller.outputs().pumpPercent - initial > 1.0);
+  tickWithFlow(controller, now += kFlowAdjustmentIntervalMs, 0);
+  const double ramped = controller.outputs().pumpPercent;
+
+  tickWithFlow(controller, now += kFlowAdjustmentIntervalMs, 80);
+  const double firstDecrease = controller.outputs().pumpPercent;
+  TEST_ASSERT_TRUE(firstDecrease < ramped && ramped - firstDecrease <= 1.0);
+  // The reading improved but remains high. An incremental PI term must not raise the command here.
+  tickWithFlow(controller, now += kFlowAdjustmentIntervalMs, 21);
+  const double nextDecrease = controller.outputs().pumpPercent;
+  TEST_ASSERT_TRUE(nextDecrease < firstDecrease && firstDecrease - nextDecrease <= 1.0);
+
+  tickWithFlow(controller, now += kFlowAdjustmentIntervalMs, 0);
+  const double increase = controller.outputs().pumpPercent - nextDecrease;
+  TEST_ASSERT_TRUE(increase > 0 && increase <= 1.0);
 }
 
 void test_flow_step_countdown_waits_for_continuous_settling_and_keeps_regulating() {
@@ -256,14 +355,16 @@ void test_flow_never_settles_when_reading_remains_outside_target_band() {
   tickWithFlow(controller, 1500, 10);
   controller.notePumpRunCommanded(1500);
 
-  for (uint32_t now = 2000; now < kFlowSettlingTimeoutMs; now += 1000) {
+  for (uint32_t now = 2000; now < 240000; now += 1000) {
     tickWithFlow(controller, now, 10);
     TEST_ASSERT_TRUE(controller.state() == State::Running);
     TEST_ASSERT_TRUE(controller.flowSettling());
     TEST_ASSERT_EQUAL_DOUBLE(2, controller.remainingSeconds(now));
     TEST_ASSERT_TRUE(controller.outputs().pumpPercent <= safety.pumpLimits.maxPercent);
   }
-  tickWithFlow(controller, kFlowSettlingTimeoutMs, 10);
+  tickWithFlow(controller, 239999, 10);
+  TEST_ASSERT_TRUE(controller.flowSettling());
+  tickWithFlow(controller, 240000, 10);
   TEST_ASSERT_TRUE(controller.state() == State::Fault);
   TEST_ASSERT_EQUAL_STRING("flow_settling_timeout", controller.fault().c_str());
   TEST_ASSERT_TRUE(controller.outputs() == Outputs{});
@@ -523,6 +624,16 @@ void test_recipe_json_validation_is_atomic() {
   Recipe recipe;
   TEST_ASSERT_NULL(parseRecipe(document.as<JsonVariantConst>(), recipe));
   TEST_ASSERT_EQUAL_STRING("JSON recipe", recipe.name.c_str());
+  TEST_ASSERT_FALSE(recipe.simulationOnly);
+  document["simulation_only"] = true;
+  TEST_ASSERT_NULL(parseRecipe(document.as<JsonVariantConst>(), recipe));
+  TEST_ASSERT_TRUE(recipe.simulationOnly);
+  document["simulation_only"] = 1;
+  TEST_ASSERT_EQUAL_STRING("simulation_only must be a boolean", parseRecipe(document.as<JsonVariantConst>(), recipe));
+  document["simulation_only"] = nullptr;
+  TEST_ASSERT_EQUAL_STRING("simulation_only must be a boolean", parseRecipe(document.as<JsonVariantConst>(), recipe));
+  TEST_ASSERT_TRUE(recipe.simulationOnly);
+  document["simulation_only"] = false;
   document["steps"][0]["pump_percent"] = "90";
   TEST_ASSERT_NOT_NULL(parseRecipe(document.as<JsonVariantConst>(), recipe));
   TEST_ASSERT_EQUAL_DOUBLE(0, recipe.steps[0].outputs.pumpPercent);
@@ -671,8 +782,12 @@ int main(int, char**) {
   RUN_TEST(test_sequence_repeats_and_stops);
   RUN_TEST(test_invalid_recipe_is_atomic);
   RUN_TEST(test_active_recipe_replacement_and_manual_rejected);
+  RUN_TEST(test_commissioned_flow_sequences_skip_review_but_keep_physical_checks);
+  RUN_TEST(test_simulation_only_recipe_cannot_start_physical_flow);
   RUN_TEST(test_flow_control_waits_for_run_and_uses_fresh_feedback_with_deadband);
-  RUN_TEST(test_fresh_zero_flow_times_out_only_after_run_is_commanded);
+  RUN_TEST(test_first_flow_has_forty_seconds_after_run_is_commanded);
+  RUN_TEST(test_loss_after_a_flow_response_still_times_out_after_twenty_seconds);
+  RUN_TEST(test_flow_startup_ramp_switches_to_cautious_trims_after_crossing_target);
   RUN_TEST(test_flow_step_countdown_waits_for_continuous_settling_and_keeps_regulating);
   RUN_TEST(test_flow_never_settles_when_reading_remains_outside_target_band);
   RUN_TEST(test_profile_limits_cover_manual_and_every_recipe_step);

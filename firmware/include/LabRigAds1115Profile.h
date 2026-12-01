@@ -3,7 +3,7 @@
 #include "PumpPwmPin.h"
 
 // Current lab rig: the replacement ESP32 owns the relays, pump and ADS1115.
-// Valve path, RUN contact, 50% command and Stop state were confirmed in the lab.
+// The lab operator confirmed full pump command with the V1/V3 water circuit.
 namespace basu {
 inline BoardConfig compiledBoardConfig() {
   BoardConfig config;
@@ -19,7 +19,7 @@ inline BoardConfig compiledBoardConfig() {
   config.pumpPwmPin = pumpPwmPin<23>();
   config.pwmSettleMs = 1500;
   config.pumpContactBit = 15;
-  config.pumpLimits.maxPercent = 50;
+  config.pumpLimits.maxPercent = 100;
   config.pumpLimits.requiredValves = std::array<bool, kValveCount>{{true, false, true, false, false, false, false}};
   config.i2cSdaPin = 22;
   config.i2cSclPin = 21;
@@ -49,7 +49,8 @@ inline BoardConfig compiledBoardConfig() {
   config.flow.minValue = 0;
   config.flow.maxValue = 105;
   config.flow.rejectRails = false;
-  config.flow.adsZeroToleranceVolts = 0.002;
+  config.flow.adsZeroToleranceVolts = 0.100;
+  config.extendedFlowZeroRangeVerified = true;
 
   config.pumpFeedback.source = AnalogSource::Ads1115;
   config.pumpFeedback.adsChannel = 2;

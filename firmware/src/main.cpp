@@ -48,8 +48,9 @@ basu::SafetyConfig makeSafety() {
   safety.flowControlEnabled = kSimulation;
 #ifdef BASU_LAB_RIG_ADS1115
   safety.flowControlEnabled = board.flow.source == basu::AnalogSource::Ads1115 &&
-      board.flow.calibrationVerified && basu::calibrationValid(board.flow) &&
+      basu::calibrationValid(board, board.flow) &&
       board.pumpCommandSource == basu::PumpCommandSource::PwmConverter;
+  safety.commissionedFlowSequences = safety.flowControlEnabled;
 #endif
   return safety;
 }
@@ -374,6 +375,7 @@ void reply(uint32_t id, const char* error = nullptr, bool hello = false,
     document["valve_count"] = basu::kValveCount;
     document["hardware_verified"] = controller.hardwareVerified();
     document["flow_control"] = controller.flowControlAvailable();
+    document["commissioned_flow_sequences"] = controller.commissionedFlowSequencesAvailable();
     if (const auto* profile = controller.manualPumpProfile(); profile && hardware.ready()) {
       JsonObject manualPump = document["manual_pump_profile"].to<JsonObject>();
       manualPump["max_percent"] = profile->maxPercent;
