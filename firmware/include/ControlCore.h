@@ -26,6 +26,14 @@ constexpr uint32_t kTelemetryIntervalMs = 250;
 constexpr uint32_t kNativeAdcSampleIntervalMs = 100;
 constexpr uint32_t kMaxPressureStartupMs = 10000;
 constexpr double kMaxTotalSeconds = 604800.0;
+constexpr double kMaxFlowTargetMlMin = 105.0;
+constexpr double kFlowToleranceMlMin = 0.5;
+constexpr uint32_t kFlowAdjustmentIntervalMs = 1500;
+constexpr uint32_t kFlowStableMs = 3000;
+constexpr uint32_t kFlowSettlingTimeoutMs = 120000;
+constexpr uint32_t kFlowNoResponseMs = 20000;
+constexpr double kFlowProportionalGain = 0.08;
+constexpr double kFlowIntegralGain = 0.07;
 
 struct Outputs {
   std::array<bool, kValveCount> valves{};
@@ -52,6 +60,7 @@ struct Step {
   std::string name;
   double durationSeconds = 0;
   Outputs outputs;
+  std::optional<double> flowTargetMlMin;
 };
 
 struct Recipe {
@@ -87,8 +96,17 @@ inline const char* validateRecipe(const Recipe& recipe, bool valve6Absent = fals
     if (!std::isfinite(step.durationSeconds) || step.durationSeconds < 0.1 ||
         step.durationSeconds > 86400) return "duration_s must be 0.1-86400";
     if (!validOutputs(step.outputs)) return "pump_percent must be finite and 0-100";
+    if (step.flowTargetMlMin &&
+        (!std::isfinite(*step.flowTargetMlMin) || *step.flowTargetMlMin < 0 ||
+         *step.flowTargetMlMin > kMaxFlowTargetMlMin || step.outputs.pumpPercent != 0))
+      return "invalid_flow_target";
     if (valve6Absent && step.outputs.valves[kValve6Slot]) return "V6 is not installed; its wire slot must remain false";
-    if (const char* error = pumpOutputLimitError(step.outputs, pumpLimits)) return error;
+    Outputs checked = step.outputs;
+    if (step.flowTargetMlMin.value_or(0) > 0) {
+      if (pumpLimits.maxPercent <= 0) return "pump_percent_exceeds_profile_limit";
+      checked.pumpPercent = std::min(1.0, pumpLimits.maxPercent);
+    }
+    if (const char* error = pumpOutputLimitError(checked, pumpLimits)) return error;
     total += step.durationSeconds;
   }
   if (!std::isfinite(total) || total * recipe.repeat > kMaxTotalSeconds)
@@ -123,6 +141,7 @@ struct SafetyConfig {
   bool valve6Absent = false;
   PumpOperatingLimits pumpLimits;
   uint32_t pressureStartupMs = 0;
+  bool flowControlEnabled = false;
 };
 
 enum class State { Idle, Running, Manual, ManualValves, Fault };
@@ -145,6 +164,9 @@ class Controller {
   const char* load(const Recipe& candidate) {
     if (state_ != State::Idle) return "recipe can only be replaced while idle";
     if (const char* error = validateRecipe(candidate, safety_.valve6Absent, safety_.pumpLimits)) return error;
+    if (!safety_.flowControlEnabled && std::any_of(candidate.steps.begin(),
+        candidate.steps.begin() + candidate.stepCount, [](const Step& step) { return step.flowTargetMlMin.has_value(); }))
+      return "flow_control_unavailable";
     recipe_ = candidate;  // Commit only after every field/step has passed validation.
     loaded_ = true;
     return nullptr;
@@ -155,13 +177,17 @@ class Controller {
     if (!loaded_) return "no recipe loaded";
     if (!safety_.simulation && !recipe_.hardwareApproved) return "recipe is not hardware approved";
     if (const char* error = readiness(now)) return error;
+    if (!safety_.simulation && !measurements_.flow.fresh(now, safety_.sensorMaxAgeMs) &&
+        std::any_of(recipe_.steps.begin(), recipe_.steps.begin() + recipe_.stepCount,
+            [](const Step& step) { return step.flowTargetMlMin.value_or(0) > 0; }))
+      return "flow_invalid_or_stale";
     valveOnlyOutputs_ = false;
     state_ = State::Running;
     stepIndex_ = 0;
     cycle_ = 1;
     stepStartedMs_ = now;
     lastHeartbeatMs_ = now;
-    outputs_ = recipe_.steps[0].outputs;
+    enterStep(now, false);
     return nullptr;
   }
 
@@ -251,6 +277,11 @@ class Controller {
   void setValveControlReady(bool ready) { safety_.valveControlReady = ready; }
   void notePumpRunCommanded(uint32_t now) {
     if (pressureStartup_ && !pressureStartup_->runCommandedMs) pressureStartup_->runCommandedMs = now;
+    if (flowTarget().value_or(0) > 0 && !flowRunCommanded_) {
+      flowRunCommanded_ = true;
+      flowLastResponseMs_ = now;
+      lastFlowAdjustmentMs_ = now;
+    }
   }
 
   void tick(uint32_t now) {
@@ -282,8 +313,9 @@ class Controller {
     // Bound loop by recipe limits; no blocking delay() or desktop-timed sequencing.
     while (state_ == State::Running) {
       const uint32_t durationMs = stepDurationMs(stepIndex_);
-      if (static_cast<uint32_t>(now - stepStartedMs_) < durationMs) break;
+      if (flowSettling_ || static_cast<uint32_t>(now - stepStartedMs_) < durationMs) break;
       stepStartedMs_ += durationMs;
+      const bool wasRegulating = flowTarget().value_or(0) > 0;
       ++stepIndex_;
       if (stepIndex_ >= static_cast<int>(recipe_.stepCount)) {
         if (cycle_ >= recipe_.repeat) {
@@ -293,8 +325,9 @@ class Controller {
         ++cycle_;
         stepIndex_ = 0;
       }
-      outputs_ = recipe_.steps[stepIndex_].outputs;
+      enterStep(now, wasRegulating);
     }
+    if (const double target = flowTarget().value_or(0); target > 0) adjustFlow(target, now);
   }
 
   bool active() const { return state_ == State::Running || state_ == State::Manual || state_ == State::ManualValves; }
@@ -306,6 +339,16 @@ class Controller {
   bool recipeLoaded() const { return loaded_; }
   bool simulation() const { return safety_.simulation; }
   bool hardwareVerified() const { return !safety_.simulation && safety_.hardwareReady && safety_.safeProfileVerified; }
+  bool flowControlAvailable() const { return safety_.flowControlEnabled && (safety_.simulation || hardwareVerified()); }
+  std::optional<double> flowTarget() const {
+    return state_ == State::Running ? recipe_.steps[stepIndex_].flowTargetMlMin : std::nullopt;
+  }
+  bool flowSettling() const { return state_ == State::Running && flowSettling_; }
+  bool takeFlowAdjustment() {
+    const bool pending = flowAdjustmentPending_;
+    flowAdjustmentPending_ = false;
+    return pending;
+  }
   const PumpOperatingLimits* manualPumpProfile() const {
     const auto& limits = safety_.pumpLimits;
     return hardwareVerified() && limits.requiredValves && limits.maxPercent > 0 ? &limits : nullptr;
@@ -323,6 +366,7 @@ class Controller {
   double remainingSeconds(uint32_t now) const {
     if (state_ != State::Running || stepIndex_ < 0) return 0;
     const uint32_t duration = stepDurationMs(stepIndex_);
+    if (flowSettling_) return duration / 1000.0;
     const uint32_t elapsed = now - stepStartedMs_;
     return elapsed >= duration ? 0 : static_cast<double>(duration - elapsed) / 1000.0;
   }
@@ -331,6 +375,74 @@ class Controller {
   struct PressureStartup {
     std::optional<uint32_t> runCommandedMs;
   };
+
+  void enterStep(uint32_t now, bool wasRegulating) {
+    const auto& step = recipe_.steps[stepIndex_];
+    const bool regulating = step.flowTargetMlMin.value_or(0) > 0;
+    const bool keepCommand = wasRegulating && regulating && outputs_.valves == step.outputs.valves;
+    const double previousCommand = outputs_.pumpPercent;
+    outputs_ = step.outputs;
+    flowAdjustmentPending_ = false;
+    flowSettling_ = regulating;
+    flowSettlingStartedMs_ = now;
+    flowStableSinceMs_.reset();
+    previousFlowError_ = 0;
+    if (keepCommand) {
+      outputs_.pumpPercent = previousCommand;
+      return;
+    }
+    flowRunCommanded_ = safety_.simulation;
+    flowLastResponseMs_ = now;
+    lastFlowAdjustmentMs_ = now;
+    if (regulating) outputs_.pumpPercent = std::min(1.0, safety_.pumpLimits.maxPercent);
+  }
+
+  void adjustFlow(double target, uint32_t now) {
+    const auto& flow = measurements_.flow;
+    if (!flow.fresh(now, safety_.sensorMaxAgeMs)) {
+      if (!safety_.simulation) latchFault("flow_invalid_or_stale");
+      return;
+    }
+    if (flow.value > 0.1 || target <= kFlowToleranceMlMin) flowLastResponseMs_ = now;
+    if (!safety_.simulation && flowRunCommanded_ && now - flowLastResponseMs_ >= kFlowNoResponseMs) {
+      latchFault("flow_not_responding");
+      return;
+    }
+    if (flowSettling_ && now - flowSettlingStartedMs_ >= kFlowSettlingTimeoutMs) {
+      latchFault("flow_settling_timeout");
+      return;
+    }
+    // Wait for the drive and the process to respond before changing speed again.
+    const uint32_t sinceAdjustment = now - lastFlowAdjustmentMs_;
+    if (!flowRunCommanded_ || static_cast<uint32_t>(now - flow.acquiredMs) >= sinceAdjustment)
+      return;
+    if (flowSettling_ && now - flow.acquiredMs > now - flowSettlingStartedMs_) return;
+    const double error = target - flow.value;
+    if (std::abs(error) <= kFlowToleranceMlMin) {
+      previousFlowError_ = error;
+      if (flowSettling_) {
+        if (!flowStableSinceMs_) flowStableSinceMs_ = flow.acquiredMs;
+        if (flow.acquiredMs - *flowStableSinceMs_ >= kFlowStableMs) {
+          flowSettling_ = false;
+          stepStartedMs_ = now;
+        }
+      }
+      return;
+    }
+    flowStableSinceMs_.reset();
+    if (sinceAdjustment < kFlowAdjustmentIntervalMs) return;
+    lastFlowAdjustmentMs_ = now;
+    // Incremental PI uses the clamped command as its state, so an unreachable
+    // target cannot accumulate integral error beyond the output limit.
+    constexpr double sampleSeconds = kFlowAdjustmentIntervalMs / 1000.0;
+    const double adjustment = std::clamp(kFlowProportionalGain * (error - previousFlowError_) +
+        kFlowIntegralGain * sampleSeconds * error, -1.0, 1.0);
+    previousFlowError_ = error;
+    const double minimum = std::min(0.1, safety_.pumpLimits.maxPercent);
+    const double next = std::clamp(outputs_.pumpPercent + adjustment, minimum, safety_.pumpLimits.maxPercent);
+    flowAdjustmentPending_ = next != outputs_.pumpPercent;
+    outputs_.pumpPercent = next;
+  }
 
   bool freshLowPressure(uint32_t now) const {
     return measurements_.pressureBelowAdcRange && !measurements_.pressure.valid &&
@@ -357,6 +469,10 @@ class Controller {
   }
   void resetOutputs() {
     pressureStartup_.reset();
+    flowRunCommanded_ = false;
+    flowAdjustmentPending_ = false;
+    flowSettling_ = false;
+    flowStableSinceMs_.reset();
     if (valveOnlyOutputs_) outputs_.valves.fill(false);
     else outputs_.valves = safety_.safeValves;
     outputs_.pumpPercent = 0;
@@ -372,6 +488,14 @@ class Controller {
   uint16_t cycle_ = 0;
   uint32_t stepStartedMs_ = 0;
   uint32_t lastHeartbeatMs_ = 0;
+  uint32_t lastFlowAdjustmentMs_ = 0;
+  uint32_t flowLastResponseMs_ = 0;
+  uint32_t flowSettlingStartedMs_ = 0;
+  std::optional<uint32_t> flowStableSinceMs_;
+  double previousFlowError_ = 0;
+  bool flowRunCommanded_ = false;
+  bool flowAdjustmentPending_ = false;
+  bool flowSettling_ = false;
   std::optional<PressureStartup> pressureStartup_;
   std::string fault_;
   bool valveOnlyOutputs_ = false;

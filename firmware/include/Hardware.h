@@ -189,7 +189,8 @@ class Hardware {
     return true;
   }
 
-  bool apply(const Outputs& requested, uint32_t now = 0, bool allowPumpRun = false) {
+  bool apply(const Outputs& requested, uint32_t now = 0, bool allowPumpRun = false,
+             bool allowFlowAdjustment = false) {
     if (simulation_) return true;
     if (!ready_) return false;
     if (!validOutputs(requested)) return fail("invalid_outputs");
@@ -204,6 +205,15 @@ class Hardware {
         pumpRunPending_ = false;
         setPumpContact(true);
       }
+      return true;
+    }
+    // Only the post-safety-tick loop may trim an already-running PWM command.
+    // Starting, stopping or changing the valves still uses the RUN interlock.
+    if (allowPumpRun && allowFlowAdjustment && pumpRunContactCommanded_ &&
+        config_.pumpCommandSource == PumpCommandSource::PwmConverter &&
+        requested.pumpPercent > 0 && applied_.pumpPercent > 0 && requested.valves == applied_.valves) {
+      if (!writePumpCommand(requested.pumpPercent)) return fail("pwm_write_failed");
+      applied_ = requested;
       return true;
     }
     // Disable pump while changing valves/speed; recipe must still include any

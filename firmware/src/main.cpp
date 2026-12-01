@@ -45,6 +45,12 @@ basu::SafetyConfig makeSafety() {
   safety.sensorMaxAgeMs = board.sensorMaxAgeMs;
   safety.pumpLimits = board.pumpLimits;
   safety.pressureStartupMs = board.pressureStartupMs;
+  safety.flowControlEnabled = kSimulation;
+#ifdef BASU_LAB_RIG_ADS1115
+  safety.flowControlEnabled = board.flow.source == basu::AnalogSource::Ads1115 &&
+      board.flow.calibrationVerified && basu::calibrationValid(board.flow) &&
+      board.pumpCommandSource == basu::PumpCommandSource::PwmConverter;
+#endif
   return safety;
 }
 basu::Controller controller(makeSafety());
@@ -367,6 +373,7 @@ void reply(uint32_t id, const char* error = nullptr, bool hello = false,
     document["protocol_version"] = 1;
     document["valve_count"] = basu::kValveCount;
     document["hardware_verified"] = controller.hardwareVerified();
+    document["flow_control"] = controller.flowControlAvailable();
     if (const auto* profile = controller.manualPumpProfile(); profile && hardware.ready()) {
       JsonObject manualPump = document["manual_pump_profile"].to<JsonObject>();
       manualPump["max_percent"] = profile->maxPercent;
@@ -551,6 +558,7 @@ void writeTelemetry(uint32_t now) {
   JsonArray valves = document["valves"].to<JsonArray>();
   for (bool state : controller.outputs().valves) valves.add(state);
   document["pump_percent"] = controller.outputs().pumpPercent;
+  if (controller.flowSettling()) document["flow_settling"] = true;
   if (const auto pwm = hardware.pumpPwmReadback()) {
     JsonObject readback = document["pump_pwm"].to<JsonObject>();
     readback["pin"] = pwm->pin;
@@ -669,8 +677,9 @@ void loop() {
   now = millis();
   controller.tick(now);
   const bool valveOnly = controller.state() == basu::State::ManualValves;
+  const bool flowAdjustment = controller.takeFlowAdjustment();
   const bool applied = valveOnly ? hardware.applyManualValves(controller.outputs().valves) :
-      (hardware.ready() ? hardware.apply(controller.outputs(), now, true) : true);
+      (hardware.ready() ? hardware.apply(controller.outputs(), now, true, flowAdjustment) : true);
   if (applied && hardware.pumpRunContactCommanded()) controller.notePumpRunCommanded(millis());
   if (!applied && controller.active()) {
     controller.setHardwareReady(false);

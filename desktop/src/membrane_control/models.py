@@ -8,6 +8,7 @@ from typing import Any
 VALVE_COUNT = 7
 MAX_STEPS = 32
 MAX_RUN_SECONDS = 604800
+MAX_FLOW_TARGET_ML_MIN = 105.0
 
 
 def number(value: Any, name: str, low: float, high: float) -> float:
@@ -60,24 +61,38 @@ class Step:
     duration_s: float = 10.0
     valves: tuple[bool, ...] = (False,) * VALVE_COUNT
     pump_percent: float = 0.0
+    flow_target_ml_min: float | None = None
 
     def validate(self) -> None:
         self.name = text(self.name, "Step name")
         self.duration_s = number(self.duration_s, "Step duration", 0.1, 86400)
         self.valves = valve_states(self.valves)
         self.pump_percent = number(self.pump_percent, "Pump setting", 0, 100)
+        if self.flow_target_ml_min is not None:
+            self.flow_target_ml_min = number(
+                self.flow_target_ml_min, "Step flow target (mL/min)", 0, MAX_FLOW_TARGET_ML_MIN)
+            if self.pump_percent != 0:
+                raise ValueError("A step must specify either a flow target or a pump setting")
 
     def to_dict(self) -> dict:
         self.validate()
+        output = {"pump_percent": self.pump_percent} if self.flow_target_ml_min is None else {
+            "flow_target_ml_min": self.flow_target_ml_min}
         return {"name": self.name, "duration_s": self.duration_s,
-                "valves": list(self.valves), "pump_percent": self.pump_percent}
+                "valves": list(self.valves), **output}
 
     @classmethod
     def from_dict(cls, data: dict) -> Step:
         if not isinstance(data, dict):
             raise ValueError("Each step must be an object")
-        result = cls(data.get("name"), data.get("duration_s"),
-                     data.get("valves"), data.get("pump_percent"))
+        if "flow_target_ml_min" in data:
+            if "pump_percent" in data:
+                raise ValueError("A step must specify either a flow target or a pump setting")
+            target = number(data["flow_target_ml_min"], "Step flow target (mL/min)", 0, MAX_FLOW_TARGET_ML_MIN)
+            result = cls(data.get("name"), data.get("duration_s"), data.get("valves"), 0, target)
+        else:
+            result = cls(data.get("name"), data.get("duration_s"),
+                         data.get("valves"), data.get("pump_percent"))
         result.validate()
         return result
 
@@ -116,6 +131,10 @@ class Recipe:
     @property
     def duration_s(self) -> float:
         return sum(s.duration_s for s in self.steps) * self.repeat
+
+    @property
+    def uses_flow_control(self) -> bool:
+        return any(step.flow_target_ml_min is not None for step in self.steps)
 
     def to_dict(self) -> dict:
         self.validate()

@@ -155,6 +155,40 @@ void test_high_to_lower_command_waits_and_distinct_new_command_restarts_delay() 
   hardware.apply(pump(50), 399, true); TEST_ASSERT_EQUAL(HIGH, fake::levels[26]);
 }
 
+void test_guarded_pwm_trim_keeps_run_and_valves_unchanged() {
+  const auto config = pwmFixture();
+  Hardware hardware(config, false);
+  TEST_ASSERT_TRUE(hardware.begin());
+  Outputs command = pump(10);
+  command.valves[0] = true;
+  TEST_ASSERT_TRUE(hardware.apply(command, 0, true, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+
+  fake::gpioEvents.clear();
+  const auto oldDuty = fake::ledcDuties[config.pumpPwmChannel];
+  command.pumpPercent = 11;
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs + 1, true, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_EQUAL(HIGH, fake::levels[config.pumpContactPin]);
+  TEST_ASSERT_TRUE(fake::gpioEvents.empty());
+  TEST_ASSERT_TRUE(fake::ledcDuties[config.pumpPwmChannel] > oldDuty);
+
+  command.valves[0] = false;
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs + 2, true, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_EQUAL(LOW, fake::levels[config.pumpContactPin]);
+  TEST_ASSERT_TRUE(hardware.apply(command, 2 * config.pwmSettleMs + 2, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+
+  command.pumpPercent = 12;
+  TEST_ASSERT_TRUE(hardware.apply(command, 2 * config.pwmSettleMs + 3, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  hardware.safeStop();
+  assertStopped(config);
+}
+
 void test_stop_cancels_pending_start_and_no_late_run_occurs() {
   const auto config = pwmFixture(); Hardware hardware(config, false);
   TEST_ASSERT_TRUE(hardware.begin());
@@ -880,6 +914,7 @@ int main() {
   RUN_TEST(test_startup_zeros_stale_channel_before_run_and_native_adc_needs_no_i2c);
   RUN_TEST(test_nominal_pwm_and_settling_hold_stop_until_safety_checked_apply);
   RUN_TEST(test_high_to_lower_command_waits_and_distinct_new_command_restarts_delay);
+  RUN_TEST(test_guarded_pwm_trim_keeps_run_and_valves_unchanged);
   RUN_TEST(test_stop_cancels_pending_start_and_no_late_run_occurs);
   RUN_TEST(test_contact_stop_precedes_pwm_zero_and_pwm_command_precedes_run);
   RUN_TEST(test_pwm_with_ads_uses_only_ads_address_and_handles_i2c_initialization_failure);

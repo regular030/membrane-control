@@ -44,7 +44,8 @@ class RunStore:
     def sample(self, run_id, snapshot):
         fields = {k: snapshot.get(k) for k in (
             "elapsed_s", "simulation", "state", "step_index", "cycle", "pressure_psi",
-            "flow_ml_min", "desired_flow_ml_min", "balance_flow_ml_min", "flux_lmh", "mass_g", "pump_percent", "pump_feedback_v",
+            "flow_ml_min", "desired_flow_ml_min", "step_flow_target_ml_min", "flow_settling",
+            "balance_flow_ml_min", "flux_lmh", "mass_g", "pump_percent", "pump_feedback_v",
             "valves", "fault", "controller_status", "balance_status", "step_name",
             "adc_monitor", "controller_readings", "sensor_source", "sensor_estimated",
             "pressure_adc_v", "flow_adc_v", "pump_feedback_adc_v")}
@@ -84,7 +85,8 @@ class RunStore:
         fields = ["time_utc", "elapsed_s", "simulation", "state", "step_index", "cycle", "pressure_psi",
                   "flow_ml_min", "desired_flow_ml_min", "balance_flow_ml_min", "flux_lmh", "mass_g", "pump_percent", "pump_feedback_v", "valves", "fault",
                   "controller_status", "balance_status", "step_name",
-                  "sensor_source", "sensor_estimated", "pressure_adc_v", "flow_adc_v", "pump_feedback_adc_v"]
+                  "sensor_source", "sensor_estimated", "pressure_adc_v", "flow_adc_v", "pump_feedback_adc_v",
+                  "step_flow_target_ml_min", "flow_settling"]
         with path.open("w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()

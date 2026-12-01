@@ -22,6 +22,12 @@ Automatic/manual requests share a one-second rate limit and wait until the
 port actually opens. Sending a request does not count as receiving a weight.
 The displayed mass and connection evidence still require actual valid data.
 
+After a disconnect, the app retries the selected port with the same settings.
+Polling recovers a silent connection after repeated unanswered requests.
+Click **Disconnect** to cancel retries. Select the new port manually if Windows
+assigns a different COM number. Losing a scale required by a run still stops
+that run, and reconnecting does not resume it.
+
 ## If no weight arrives
 
 Open **Test scale / raw data** in the Balance section. This closes the main

@@ -85,21 +85,30 @@ For a real experiment, use only the lab's approved sequence and measurement
 settings. Membrane area affects flux; liquid density affects flow calculated
 from the scale. Do not change these values just to make a graph look right.
 
-## Compare desired and measured flow
+## Control flow during a sequence
 
 To set pump speed in mL/min, enter **Estimated pump flow** under **Pump settings**,
 then click **Start pump** or **Apply speed**. The estimate uses the measured
-49 mL/min at 11% and is available up to 49 mL/min. Actual flow can vary with the
-experiment. For a preset, select a row in **Sequence editor** and click
-**Set step flow**. Review the changed step before running it on the rig.
+  49 mL/min at 11% and is available up to 49 mL/min.
+
+  In **Sequence editor**, enter a **Flow target (mL/min)** for each step. The
+  updated controller uses the calibrated A1 flow sensor to adjust output toward
+  the target within ±0.5 mL/min. After a speed change, it waits 1.5 seconds
+  before making another adjustment. A positive step holds its timer until the
+  measured flow stays in range for three seconds, then continues adjusting
+  throughout the timed hold. A target that cannot settle within two minutes
+  stops the sequence. Enter 0 for a pump-off step. Older steps show their saved
+  fixed pump percentage until you enter a flow target. Review the sequence for
+  the rig before starting.
 
 Enter **Desired flow (mL/min)** on Dashboard and click **Apply target**. This
-changes only the comparison target, not the pump setting or other sequence
-edits. You can also set it in **Sequence editor**, then use **Apply sequence**.
-The value is saved with custom presets and restored when you import one.
+  sets the chart reference for fixed-speed steps. The same reference is
+  available under **Reference flow** in **Sequence editor**. Custom presets
+  retain both this reference and any per-step flow targets.
 
 The flow graph shows **Measured flow** and a separate dashed **Desired flow**
-line. Recorded samples and exported CSV files include both values; the target
+  line. Recorded samples and exported CSV files include both values, the
+  active step target, and whether the step is still settling. The target
 is not substituted for a missing measurement. Older presets start with a target
 of 0 mL/min, and older run samples export a blank target column.
 
