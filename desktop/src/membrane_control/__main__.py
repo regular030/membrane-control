@@ -39,6 +39,7 @@ def main():
     mode.add_argument("--pump-voltage-test", metavar="PORT", help="Open the USB pump voltage test")
     mode.add_argument("--pump-open-bucket-test", metavar="PORT", help="Open the isolated pump test")
     parser.add_argument("--data-dir", type=Path, help="Operator data directory")
+    parser.add_argument("--presets-dir", type=Path, help="Folder for custom sequence presets")
     parser.add_argument("--screenshot", type=Path, help="Save a UI screenshot after startup")
     parser.add_argument("--quit-after", type=float, help="Exit after a number of seconds (testing)")
     args = parser.parse_args()
@@ -77,7 +78,7 @@ def main():
     app.setPalette(palette)
     app.setApplicationName("Membrane Control")
     app.setOrganizationName("Basu Lab")
-    controller = AppController(data_dir, simulation=args.demo)
+    controller = AppController(data_dir, simulation=args.demo, presets_dir=args.presets_dir)
     window = MainWindow(controller)
     def exception_handler(kind, value, traceback):
         logging.critical("Application error", exc_info=(kind, value, traceback))

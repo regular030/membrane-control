@@ -52,14 +52,19 @@ inline bool finiteJsonNumber(JsonVariantConst value) {
   return !value.is<bool>() && value.is<double>() && std::isfinite(value.as<double>());
 }
 
-inline const char* parseOutputs(JsonVariantConst valves, JsonVariantConst pump, Outputs& destination) {
+inline const char* parseValveStates(JsonVariantConst valves, std::array<bool, kValveCount>& destination) {
   if (!valves.is<JsonArrayConst>() || valves.size() != kValveCount)
     return "valves must contain exactly seven booleans";
-  Outputs candidate;
   for (std::size_t i = 0; i < kValveCount; ++i) {
     if (!valves[i].is<bool>()) return "valve states must be booleans";
-    candidate.valves[i] = valves[i].as<bool>();
+    destination[i] = valves[i].as<bool>();
   }
+  return nullptr;
+}
+
+inline const char* parseOutputs(JsonVariantConst valves, JsonVariantConst pump, Outputs& destination) {
+  Outputs candidate;
+  if (const char* error = parseValveStates(valves, candidate.valves)) return error;
   if (!finiteJsonNumber(pump)) return "pump_percent must be a finite number";
   candidate.pumpPercent = pump.as<double>();
   if (!validOutputs(candidate)) return "pump_percent must be 0-100";
@@ -96,6 +101,8 @@ inline const char* parseRecipe(JsonVariantConst value, Recipe& destination) {
     return "recipe name and description must be strings";
   if (!value["hardware_approved"].is<bool>() || !value["require_balance"].is<bool>())
     return "recipe approval and balance requirement must be booleans";
+  const auto simulationOnly = value["simulation_only"];
+  if (!simulationOnly.isUnbound() && !simulationOnly.is<bool>()) return "simulation_only must be a boolean";
   if (value["repeat"].is<bool>() || !value["repeat"].is<uint32_t>() || value["repeat"].as<uint32_t>() < 1 ||
       value["repeat"].as<uint32_t>() > 100) return "repeat must be an integer 1-100";
   if (!finiteJsonNumber(value["sample_interval_s"])) return "sample_interval_s must be a finite number";
@@ -107,6 +114,7 @@ inline const char* parseRecipe(JsonVariantConst value, Recipe& destination) {
   candidate.description = value["description"].as<const char*>();
   candidate.hardwareApproved = value["hardware_approved"].as<bool>();
   candidate.requireBalance = value["require_balance"].as<bool>();
+  candidate.simulationOnly = simulationOnly.as<bool>();
   candidate.repeat = value["repeat"].as<uint16_t>();
   candidate.sampleIntervalSeconds = value["sample_interval_s"].as<double>();
   candidate.stepCount = value["steps"].size();
@@ -116,7 +124,21 @@ inline const char* parseRecipe(JsonVariantConst value, Recipe& destination) {
     if (!finiteJsonNumber(step["duration_s"])) return "duration_s must be a finite number";
     candidate.steps[i].name = step["name"].as<const char*>();
     candidate.steps[i].durationSeconds = step["duration_s"].as<double>();
-    if (const char* error = parseOutputs(step["valves"], step["pump_percent"], candidate.steps[i].outputs)) return error;
+    const auto fields = step.as<JsonObjectConst>();
+    bool hasPump = false;
+    bool hasTarget = false;
+    for (JsonPairConst field : fields) {
+      const std::string key = field.key().c_str();
+      hasPump |= key == "pump_percent";
+      hasTarget |= key == "flow_target_ml_min";
+    }
+    if (hasTarget) {
+      if (hasPump || !finiteJsonNumber(step["flow_target_ml_min"])) return "invalid_flow_target";
+      candidate.steps[i].flowTargetMlMin = step["flow_target_ml_min"].as<double>();
+      if (const char* error = parseValveStates(step["valves"], candidate.steps[i].outputs.valves)) return error;
+    } else if (const char* error = parseOutputs(step["valves"], step["pump_percent"], candidate.steps[i].outputs)) {
+      return error;
+    }
   }
   if (const char* error = validateRecipe(candidate)) return error;
   destination = candidate;

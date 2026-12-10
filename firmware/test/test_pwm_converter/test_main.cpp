@@ -155,6 +155,40 @@ void test_high_to_lower_command_waits_and_distinct_new_command_restarts_delay() 
   hardware.apply(pump(50), 399, true); TEST_ASSERT_EQUAL(HIGH, fake::levels[26]);
 }
 
+void test_guarded_pwm_trim_keeps_run_and_valves_unchanged() {
+  const auto config = pwmFixture();
+  Hardware hardware(config, false);
+  TEST_ASSERT_TRUE(hardware.begin());
+  Outputs command = pump(10);
+  command.valves[0] = true;
+  TEST_ASSERT_TRUE(hardware.apply(command, 0, true, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+
+  fake::gpioEvents.clear();
+  const auto oldDuty = fake::ledcDuties[config.pumpPwmChannel];
+  command.pumpPercent = 11;
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs + 1, true, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_EQUAL(HIGH, fake::levels[config.pumpContactPin]);
+  TEST_ASSERT_TRUE(fake::gpioEvents.empty());
+  TEST_ASSERT_TRUE(fake::ledcDuties[config.pumpPwmChannel] > oldDuty);
+
+  command.valves[0] = false;
+  TEST_ASSERT_TRUE(hardware.apply(command, config.pwmSettleMs + 2, true, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_EQUAL(LOW, fake::levels[config.pumpContactPin]);
+  TEST_ASSERT_TRUE(hardware.apply(command, 2 * config.pwmSettleMs + 2, true));
+  TEST_ASSERT_TRUE(hardware.pumpRunContactCommanded());
+
+  command.pumpPercent = 12;
+  TEST_ASSERT_TRUE(hardware.apply(command, 2 * config.pwmSettleMs + 3, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  hardware.safeStop();
+  assertStopped(config);
+}
+
 void test_stop_cancels_pending_start_and_no_late_run_occurs() {
   const auto config = pwmFixture(); Hardware hardware(config, false);
   TEST_ASSERT_TRUE(hardware.begin());
@@ -535,6 +569,42 @@ void test_onboard_contact_opens_even_if_pwm_cannot_be_zeroed() {
   TEST_ASSERT_EQUAL_HEX16(0, latchedWords().back().word);
 }
 
+void test_sequence_path_switch_opens_run_before_latching_the_new_valves() {
+  auto config = onboardContactFixture();
+  config.valveBits = {{0, 1, 2, 3, 5, -1, 6}};
+  config.pumpLimits.requiredValves = std::array<bool, kValveCount>{{true, false, true, false, false, false, false}};
+  const SequencePumpPath cip{{true, true, false, false, false, false, false}, 50};
+  const SequencePumpPath backwash{{false, false, false, false, true, false, true}, 50};
+  config.pumpLimits.sequencePumpPaths = {{cip, backwash}};
+  Hardware hardware(config, false);
+  TEST_ASSERT_TRUE(hardware.begin());
+  const Outputs cleaning{cip.valves, 40};
+  const Outputs reversing{backwash.valves, 50};
+  TEST_ASSERT_TRUE(hardware.apply(cleaning, 1000, false, false, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_TRUE(hardware.apply(cleaning, 1100, true, false, true));
+  TEST_ASSERT_EQUAL_HEX16(0x8003, latchedWords().back().word);
+
+  fake::gpioEvents.clear();
+  fake::ledcEvents.clear();
+  TEST_ASSERT_TRUE(hardware.apply(reversing, 1101, true, false, true));
+  const auto words = latchedWords();
+  TEST_ASSERT_EQUAL(2, words.size());
+  TEST_ASSERT_EQUAL_HEX16(0x0003, words[0].word);
+  TEST_ASSERT_EQUAL_HEX16(0x0060, words[1].word);
+  TEST_ASSERT_TRUE(words[1].sequence < fake::ledcEvents.front().sequence);
+  TEST_ASSERT_TRUE(hardware.apply(reversing, 1200, true, false, true));
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_TRUE(hardware.apply(reversing, 1201, true, false, true));
+  TEST_ASSERT_EQUAL_HEX16(0x8060, latchedWords().back().word);
+
+  TEST_ASSERT_FALSE(hardware.apply({backwash.valves, 50.01}, 1202, true, true, true));
+  TEST_ASSERT_EQUAL_STRING("pump_percent_exceeds_profile_limit", hardware.error());
+  TEST_ASSERT_EQUAL_HEX16(0, latchedWords().back().word);
+  TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
+  TEST_ASSERT_EQUAL(0, fake::ledcDuties[0]);
+}
+
 void test_hardware_profile_limits_cannot_be_bypassed() {
   auto config = onboardContactFixture();
   config.valveBits[kValve6Slot] = -1;
@@ -880,6 +950,7 @@ int main() {
   RUN_TEST(test_startup_zeros_stale_channel_before_run_and_native_adc_needs_no_i2c);
   RUN_TEST(test_nominal_pwm_and_settling_hold_stop_until_safety_checked_apply);
   RUN_TEST(test_high_to_lower_command_waits_and_distinct_new_command_restarts_delay);
+  RUN_TEST(test_guarded_pwm_trim_keeps_run_and_valves_unchanged);
   RUN_TEST(test_stop_cancels_pending_start_and_no_late_run_occurs);
   RUN_TEST(test_contact_stop_precedes_pwm_zero_and_pwm_command_precedes_run);
   RUN_TEST(test_pwm_with_ads_uses_only_ads_address_and_handles_i2c_initialization_failure);
@@ -896,6 +967,7 @@ int main() {
   RUN_TEST(test_onboard_startup_latches_stopped_before_enabling_outputs);
   RUN_TEST(test_onboard_contact_opens_before_valve_and_pwm_changes_and_waits_to_run);
   RUN_TEST(test_onboard_contact_opens_even_if_pwm_cannot_be_zeroed);
+  RUN_TEST(test_sequence_path_switch_opens_run_before_latching_the_new_valves);
   RUN_TEST(test_hardware_profile_limits_cannot_be_bypassed);
   RUN_TEST(test_manual_pump_handoff_holds_the_existing_valves_until_run);
   RUN_TEST(test_manual_valves_leave_onboard_contact_off_with_full_or_fallback_profile);

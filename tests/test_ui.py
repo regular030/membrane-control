@@ -672,6 +672,8 @@ def test_manual_controls_use_applied_review_not_an_unsaved_checkbox(screen):
     controller.snapshot.update(controller_connected=True, simulation=False,
                                hardware_verified=True, pressure_psi=0)
     controller.last_telemetry = now[0]
+    controller.device["flow_control"] = True
+    window._populate_recipe(Recipe(name="Manual pump check"))
     window.recipe_approved.setChecked(True)
     window._update_view(dict(controller.snapshot))
     assert window.start_button.isEnabled()

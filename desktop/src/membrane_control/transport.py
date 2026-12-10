@@ -5,7 +5,7 @@ import math
 import queue
 import threading
 import time
-from .engine import SequenceEngine
+from .engine import SIMULATED_FLOW_PER_PERCENT, SequenceEngine
 from .models import Recipe
 from . import __version__
 
@@ -441,7 +441,7 @@ class Simulator:
         deadline = self.last_heartbeat + 3.0
         if self.engine.state in ("running", "manual") and now >= deadline:
             completed_before_timeout = (self.engine.state == "running"
-                and self.engine.started + self.engine.recipe.duration_s < deadline)
+                and self.engine.started + self.engine.duration_s < deadline)
             if not completed_before_timeout:
                 self.engine.fail("Controller heartbeat timeout")
                 return
@@ -455,7 +455,8 @@ class Simulator:
         try:
             if command == "hello":
                 reply.update(type="hello", device="basu-membrane-control", firmware_version=__version__,
-                             protocol_version=1, valve_count=7, hardware_verified=False, simulation=True)
+                             protocol_version=1, valve_count=7, hardware_verified=False, simulation=True,
+                             flow_control=True)
             elif command == "heartbeat":
                 self.last_heartbeat = now
             elif command == "load_recipe":
@@ -482,7 +483,7 @@ class Simulator:
         now = self.clock() if now is None else now
         self._advance(now)
         pump = self.engine.pump_percent
-        flow = pump * 1.5 if any(self.engine.valves) else 0.0
+        flow = pump * SIMULATED_FLOW_PER_PERCENT if any(self.engine.valves) else 0.0
         flow *= 1 + 0.015 * math.sin(now)
         self.mass += flow / 60 * max(0, min(now - self.last_poll, 5.0))
         self.last_poll = now
@@ -491,6 +492,7 @@ class Simulator:
             "state": self.engine.state, "step_index": self.engine.step_index, "cycle": self.engine.cycle,
             "remaining_s": self.engine.remaining_s, "valves": list(self.engine.valves), "pump_percent": pump,
             "pressure_psi": pump * 0.12, "flow_ml_min": flow, "pump_feedback_v": pump / 10,
+            "flow_settling": self.engine.flow_settling,
             "fault": self.engine.fault, "hardware_verified": False, "simulation": True})
         return events
 

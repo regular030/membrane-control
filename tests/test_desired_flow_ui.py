@@ -42,8 +42,7 @@ def test_dashboard_and_editor_target_edits_stay_in_sync(screen):
     assert controller.snapshot['desired_flow_ml_min'] == 0  # Edits are not yet applied.
     window._apply_recipe()
     assert controller.recipe.desired_flow_ml_min == controller.snapshot['desired_flow_ml_min'] == 73.5
-    assert 'comparison' in window.desired_flow_note.text()
-    assert 'pump output remains set in %' in window.desired_flow_note.text()
+    assert 'fixed-speed steps' in window.desired_flow_note.text()
 
 
 def test_apply_target_preserves_pending_sequence_edits_and_pump_output(screen, monkeypatch):
@@ -161,15 +160,72 @@ def test_estimated_manual_flow_stages_command_until_start(screen):
     assert controller.driver.engine.pump_percent == 11
 
 
-def test_cwf_step_flow_converts_to_percent_and_requires_review(screen, monkeypatch):
+def test_legacy_powered_step_requires_a_flow_target(screen):
     window, controller, _ = screen
-    window._populate_recipe(controller.presets["CWF water test"])
-    window.steps_table.selectRow(1)
-    monkeypatch.setattr(QInputDialog, "getDouble", lambda *a: (24.5, True))
-    window._set_step_flow()
+    from copy import deepcopy
+    recipe = deepcopy(controller.presets["CWF water test"])
+    recipe.steps[1].flow_target_ml_min = None
+    recipe.steps[1].pump_percent = 25
+    window._populate_recipe(recipe)
+    flow = window.steps_table.cellWidget(1, 9)
+    assert flow.text() == "Set target"
+    with pytest.raises(ValueError, match="Enter a flow target"):
+        window._collect_recipe()
+    flow.setValue(24.5)
     recipe = window._collect_recipe()
-    assert recipe.steps[1].pump_percent == 5.5
+    assert recipe.steps[1].flow_target_ml_min == 24.5
+    assert recipe.steps[1].pump_percent == 0
+    assert recipe.to_wire_dict()["steps"][1]["flow_target_ml_min"] == 24.5
+    assert "pump_percent" not in recipe.to_wire_dict()["steps"][1]
     assert not recipe.hardware_approved
+    window.steps_table.selectRow(1)
+    window._move_step(1)
+    assert window._collect_recipe().steps[2].flow_target_ml_min == 24.5
+
+
+def test_flow_step_target_is_live_during_a_simulated_run(screen):
+    window, controller, now = screen
+    window.steps_table.cellWidget(0, 9).setValue(24.5)
+    window._start_run()
+    for _ in range(3):
+        now[0] += 0.2
+        controller.tick()
+    assert controller.snapshot["state"] == "running"
+    assert controller.snapshot["step_flow_target_ml_min"] == 24.5
+    assert controller.snapshot["desired_flow_ml_min"] == 24.5
+    assert controller.snapshot["flow_ml_min"] == pytest.approx(24.5, abs=0.5)
+    assert controller.snapshot["flow_settling"]
+    assert controller.snapshot["remaining_s"] == 5
+    window._update_view(dict(controller.snapshot))
+    assert "Settling before hold" in window.run_summary.text()
+    for _ in range(15):
+        now[0] += 0.2
+        controller.tick()
+    assert not controller.snapshot["flow_settling"]
+    assert controller.snapshot["remaining_s"] < 5
+    window._update_view(dict(controller.snapshot))
+    assert "Within tolerance" in window.run_summary.text()
+    records = controller.recorded_samples_after(0)
+    assert any(sample["step_flow_target_ml_min"] == 24.5 and sample["flow_settling"] for sample in records)
+    controller.stop_run()
+    controller.tick()
+    assert controller.snapshot["step_flow_target_ml_min"] is None
+
+
+def test_commissioned_cwf_preset_starts_without_review_checkbox(screen):
+    window, controller, now = screen
+    controller.set_simulation(False)
+    from copy import deepcopy
+    recipe = deepcopy(controller.presets["CWF water test"])
+    recipe.hardware_approved = False
+    window._populate_recipe(recipe)
+    controller.device.update(flow_control=True, commissioned_flow_sequences=True)
+    controller.snapshot.update(controller_connected=True, simulation=False,
+                               hardware_verified=True, pressure_psi=0, flow_ml_min=0)
+    controller.last_telemetry = now[0]
+    window._update_view(dict(controller.snapshot))
+    assert window.recipe_approved.isHidden()
+    assert window.start_button.isEnabled()
 
 
 def test_manual_pump_shows_readiness_blocker(screen):
@@ -205,24 +261,25 @@ def test_manual_pump_shows_readiness_blocker(screen):
     assert not window.manual_apply.isEnabled()
 
 
-def test_reviewed_manual_pump_start_uses_fixed_valves_and_limit(screen, monkeypatch):
+@pytest.mark.parametrize("profile_id,maximum", [(None, 50), ("lab_rig_ads1115", 100)])
+def test_reviewed_manual_pump_start_uses_fixed_valves_and_limit(screen, monkeypatch, profile_id, maximum):
     window, controller, now = screen
     controller.set_simulation(False)
     controller.last_telemetry = now[0]
     valves = [True, False, True, False, False, False, False]
     controller.snapshot.update(controller_connected=True, simulation=False, hardware_verified=True,
-                               pressure_psi=0, valve_control_ready=True,
-                               manual_pump_profile={"max_percent": 50, "valves": valves})
+                               pressure_psi=0, valve_control_ready=True, profile_id=profile_id,
+                               manual_pump_profile={"max_percent": maximum, "valves": valves})
     sent = []
     monkeypatch.setattr(controller, "set_manual", lambda selected, speed: sent.append((selected, speed)))
     window._update_view(dict(controller.snapshot))
     assert not controller.recipe.hardware_approved
-    assert window.manual_pump.maximum() == 50
+    assert window.manual_pump.maximum() == maximum
     assert "V1 and V3" in window.manual_pump_status.text()
-    window.manual_pump.setValue(75)
-    assert window.manual_pump.value() == 50
+    window.manual_pump.setValue(maximum + 1)
+    assert window.manual_pump.value() == maximum
     window.manual_apply.click()
-    assert sent == [(valves, 50)]
+    assert sent == [(valves, maximum)]
 
     controller.snapshot.update(state="manual_valves", valves=[False] * 7)
     window._update_view(dict(controller.snapshot))
@@ -231,7 +288,7 @@ def test_reviewed_manual_pump_start_uses_fixed_valves_and_limit(screen, monkeypa
     controller.snapshot["valves"] = valves
     window._update_view(dict(controller.snapshot))
     assert window.manual_apply.isEnabled()
-    controller.snapshot.update(state="manual", pump_percent=50)
+    controller.snapshot.update(state="manual", pump_percent=maximum)
     window._update_view(dict(controller.snapshot))
     assert not any(button.isEnabled() for button in window.valve_buttons)
     assert window.manual_stop.isEnabled()

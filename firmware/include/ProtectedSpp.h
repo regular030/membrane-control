@@ -10,7 +10,8 @@
 
 namespace basu::protectedSpp {
 
-constexpr std::size_t kFrameBytes = 1024;
+// One complete JSON line, independent of the Bluetooth packet size.
+constexpr std::size_t kFrameBytes = 1536;
 enum class PairingStatus { Waiting, Ready, Failed };
 const char* begin(bool pairingOnly = false);
 bool requestPairing();

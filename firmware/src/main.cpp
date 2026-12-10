@@ -45,6 +45,14 @@ basu::SafetyConfig makeSafety() {
   safety.sensorMaxAgeMs = board.sensorMaxAgeMs;
   safety.pumpLimits = board.pumpLimits;
   safety.pressureStartupMs = board.pressureStartupMs;
+  safety.flowControlEnabled = kSimulation;
+#ifdef BASU_LAB_RIG_ADS1115
+  safety.flowControlEnabled = board.flow.source == basu::AnalogSource::Ads1115 &&
+      basu::calibrationValid(board, board.flow) &&
+      board.pumpCommandSource == basu::PumpCommandSource::PwmConverter;
+  safety.commissionedFlowSequences = safety.flowControlEnabled;
+  safety.autoApproveValidatedPrograms = safety.flowControlEnabled;
+#endif
   return safety;
 }
 basu::Controller controller(makeSafety());
@@ -284,14 +292,16 @@ void writeDocument(const JsonDocument& document, bool telemetry = false) {
 #elif defined(BASU_BLUETOOTH_DRY_RUN)
   if (!bluetoothSessionCurrent()) return;
 #endif
-  // Only the controller loop serializes frames. Keep this buffer off its
-  // stack and write the complete bounded frame to either transport at once.
+  // Serialize a complete line; the protected Bluetooth worker handles packet boundaries.
+#ifdef BASU_BLUETOOTH_PHYSICAL
+  static char frame[basu::protectedSpp::kFrameBytes];
+#else
   static char frame[1024];
+#endif
   if (measureJson(document) >= sizeof(frame)) return;
   const std::size_t length = serializeJson(document, frame, sizeof(frame));
   frame[length] = '\n';
 #ifdef BASU_BLUETOOTH_PHYSICAL
-  static_assert(sizeof(frame) == basu::protectedSpp::kFrameBytes);
   basu::protectedSpp::send(physicalBluetoothToken, frame, length + 1, telemetry);
 #elif defined(BASU_BLUETOOTH_DRY_RUN)
   bluetooth.write(reinterpret_cast<const uint8_t*>(frame), length + 1);
@@ -367,12 +377,23 @@ void reply(uint32_t id, const char* error = nullptr, bool hello = false,
     document["protocol_version"] = 1;
     document["valve_count"] = basu::kValveCount;
     document["hardware_verified"] = controller.hardwareVerified();
+    document["flow_control"] = controller.flowControlAvailable();
+    document["commissioned_flow_sequences"] = controller.commissionedFlowSequencesAvailable();
+    document["auto_approve_validated_programs"] = controller.validatedProgramsAutoApproved();
     if (const auto* profile = controller.manualPumpProfile(); profile && hardware.ready()) {
       JsonObject manualPump = document["manual_pump_profile"].to<JsonObject>();
       manualPump["max_percent"] = profile->maxPercent;
       if (const auto startupMs = controller.manualPressureStartupMs()) manualPump["pressure_startup_ms"] = startupMs;
       JsonArray valves = manualPump["valves"].to<JsonArray>();
       for (bool valve : *profile->requiredValves) valves.add(valve);
+    }
+    if (controller.commissionedFlowSequencesAvailable()) {
+      JsonArray paths = document["sequence_pump_paths"].to<JsonArray>();
+      for (const auto& path : board.pumpLimits.sequencePumpPaths) {
+        if (!path) continue;
+        JsonArray valves = paths.add<JsonArray>();
+        for (bool valve : path->valves) valves.add(valve);
+      }
     }
     document["simulation"] = kSimulation;
   }
@@ -453,7 +474,8 @@ void handleLine(uint32_t now) {
   // Apply before acknowledging an actuator command. Failure is a latched fault.
   // A serial batch can take time: do not backdate a newly written PWM command's
   // settling interval to the loop timestamp captured before reading the batch.
-  if (!error && (command == "start" || command == "manual") && !hardware.apply(controller.outputs(), millis(), false)) {
+  if (!error && (command == "start" || command == "manual") &&
+      !hardware.apply(controller.outputs(), millis(), false, false, controller.sequencePumpPathsAvailable())) {
     controller.latchFault(hardware.error());
     hardware.safeStop();
     error = hardware.error();
@@ -551,6 +573,7 @@ void writeTelemetry(uint32_t now) {
   JsonArray valves = document["valves"].to<JsonArray>();
   for (bool state : controller.outputs().valves) valves.add(state);
   document["pump_percent"] = controller.outputs().pumpPercent;
+  if (controller.flowSettling()) document["flow_settling"] = true;
   if (const auto pwm = hardware.pumpPwmReadback()) {
     JsonObject readback = document["pump_pwm"].to<JsonObject>();
     readback["pin"] = pwm->pin;
@@ -669,8 +692,10 @@ void loop() {
   now = millis();
   controller.tick(now);
   const bool valveOnly = controller.state() == basu::State::ManualValves;
+  const bool flowAdjustment = controller.takeFlowAdjustment();
   const bool applied = valveOnly ? hardware.applyManualValves(controller.outputs().valves) :
-      (hardware.ready() ? hardware.apply(controller.outputs(), now, true) : true);
+      (hardware.ready() ? hardware.apply(controller.outputs(), now, true, flowAdjustment,
+                                         controller.sequencePumpPathsAvailable()) : true);
   if (applied && hardware.pumpRunContactCommanded()) controller.notePumpRunCommanded(millis());
   if (!applied && controller.active()) {
     controller.setHardwareReady(false);

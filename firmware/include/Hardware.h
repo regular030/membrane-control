@@ -45,7 +45,7 @@ inline const char* classifySensorStatus(const BoardConfig& board, const AnalogCo
   if (simulation) return "simulated";
   if (input.source == AnalogSource::Disabled) return "not_configured";
   if (!board.verifiedBoardConfig || !board.safeProfileVerified) return "profile_locked";
-  if (!calibrationValid(input)) return "uncalibrated";
+  if (!calibrationValid(board, input)) return "uncalibrated";
   if (!profileValidated) return "profile_locked";
   if (!hardwareReady || acquisition == SensorReadState::Unavailable) return "hardware_unavailable";
   if (acquisition == SensorReadState::Never) return "stale";
@@ -189,13 +189,14 @@ class Hardware {
     return true;
   }
 
-  bool apply(const Outputs& requested, uint32_t now = 0, bool allowPumpRun = false) {
+  bool apply(const Outputs& requested, uint32_t now = 0, bool allowPumpRun = false,
+             bool allowFlowAdjustment = false, bool allowSequencePaths = false) {
     if (simulation_) return true;
     if (!ready_) return false;
     if (!validOutputs(requested)) return fail("invalid_outputs");
     if (hasAbsentValve6(config_) && requested.valves[kValve6Slot])
       return fail("V6 is not installed; its wire slot must remain false");
-    if (const char* error = pumpOutputLimitError(requested, config_.pumpLimits)) return fail(error);
+    if (const char* error = pumpOutputLimitError(requested, config_.pumpLimits, allowSequencePaths)) return fail(error);
     if (requested == applied_) {
       // Only the main loop passes allowPumpRun, after the current safety tick.
       // Sensor acquisition and serial ACK paths never release this contact.
@@ -204,6 +205,15 @@ class Hardware {
         pumpRunPending_ = false;
         setPumpContact(true);
       }
+      return true;
+    }
+    // Only the post-safety-tick loop may trim an already-running PWM command.
+    // Starting, stopping or changing the valves still uses the RUN interlock.
+    if (allowPumpRun && allowFlowAdjustment && pumpRunContactCommanded_ &&
+        config_.pumpCommandSource == PumpCommandSource::PwmConverter &&
+        requested.pumpPercent > 0 && applied_.pumpPercent > 0 && requested.valves == applied_.valves) {
+      if (!writePumpCommand(requested.pumpPercent)) return fail("pwm_write_failed");
+      applied_ = requested;
       return true;
     }
     // Disable pump while changing valves/speed; recipe must still include any
@@ -606,7 +616,7 @@ class Hardware {
   void recordAdsReading(std::size_t index, std::optional<double> volts, uint32_t now) {
     const auto configured = inputs();
     Reading& reading = *readings()[index];
-    reading = calibratedReading(*configured[index], volts.value_or(NAN), now);
+    reading = calibratedReading(config_, *configured[index], volts.value_or(NAN), now);
     sensorReadState_[index] = !volts ? SensorReadState::Unavailable :
         (reading.valid ? SensorReadState::Reading : SensorReadState::OutOfRange);
     adsPinVolts_[index] = volts && std::isfinite(*volts) && *volts >= -4.096 && *volts <= 3.3

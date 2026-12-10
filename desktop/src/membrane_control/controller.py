@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections import deque
 import copy
+import hashlib
 import json
 import math
 import logging
@@ -12,7 +13,7 @@ from .balance import MassFlow, parse_mass
 from .ads1115_monitor import Ads1115Monitor
 from .adc_display import adc_display_values, adc_monitor_selected
 from .device_status import (
-    MANUAL_VALVE_IDS, SENSOR_KEYS, checked_controller_diagnostics, checked_manual_pump_profile,
+    LAB_RIG_PROFILE_ID, MANUAL_VALVE_IDS, SENSOR_KEYS, checked_controller_diagnostics, checked_manual_pump_profile,
     checked_pressure_startup, checked_sensor_status, checked_valve_control,
 )
 from .esp32_link_log import Esp32LinkLog
@@ -25,6 +26,9 @@ DEFAULT_SETTINGS = {"membrane_area_m2": 0.01, "density_g_ml": 1.0,
                     "record_interval_s": 1.0, "require_balance": False,
                     "max_pressure_psi": 20.0}
 REQUEST_TIMEOUT_S = 3.0
+BALANCE_RETRY_DELAY_S = 3.0
+BALANCE_OPEN_TIMEOUT_S = 8.0
+BALANCE_MAX_UNANSWERED_POLLS = 8
 LAB_CONTROLLER_FALLBACK_PORT = "COM9"
 LAB_ADC_MONITOR_PORT = "COM5"
 LAB_CONTROLLER_BLUETOOTH_ADDRESS = "8C94DF4F8AEA"
@@ -96,10 +100,12 @@ def _pump_motion_fields(packet):
 
 
 class AppController:
-    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True):
+    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True, presets_dir=None):
         self.clock = clock
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.presets_dir = Path(presets_dir).resolve() if presets_dir is not None else self.data_dir / "presets"
+        self.presets_dir.mkdir(parents=True, exist_ok=True)
         self.store = RunStore(self.data_dir)
         self.settings = dict(DEFAULT_SETTINGS)
         self.log = deque(maxlen=100)
@@ -115,7 +121,19 @@ class AppController:
             except (ValueError, TypeError, OSError):
                 self.log.append("Saved settings could not be read; using documented defaults")
         self.presets = built_in_recipes()
-        self.recipe = copy.deepcopy(next(iter(self.presets.values())))
+        self.active_recipe_path = self.data_dir / "active-sequence.json"
+        default_recipe = next(iter(self.presets.values()))
+        if not simulation:
+            default_recipe = self.list_presets().get("CWF water test", default_recipe)
+            if self.active_recipe_path.is_file():
+                try:
+                    previous_recipe = read_recipe(self.active_recipe_path)
+                    if not previous_recipe.simulation_only:
+                        default_recipe = previous_recipe
+                except (ValueError, OSError):
+                    self._log("Last applied sequence could not be read; using the default preset")
+        self.recipe = copy.deepcopy(default_recipe)
+        self._recipe_needs_upload = False
         self.driver = None
         self.balance = None
         self.adc_monitor = Ads1115Monitor(clock=self.clock)
@@ -123,6 +141,10 @@ class AppController:
         self.balance_polling = False
         self.balance_port_open = False
         self.last_balance_request = None
+        self._balance_connection = None
+        self._balance_retry_at = None
+        self._balance_open_deadline = None
+        self._balance_unanswered_polls = 0
         self.simulation = True
         self.device = {}
         self.pending = {}
@@ -149,10 +171,10 @@ class AppController:
         self.closed = False
         self.snapshot = {"state": "idle", "simulation": True, "controller_connected": False,
             "controller_status": "Not connected", "balance_connected": False,
-            "balance_polling": False,
+            "balance_polling": False, "balance_reconnecting": False,
             "balance_status": "Not connected", "hardware_verified": False,
             "controller_mode": None, "hardware_status": None, "sensor_inputs": {}, "sensor_status": {},
-            "manual_pump_profile": None, "pressure_startup": None,
+            "profile_id": None, "manual_pump_profile": None, "sequence_pump_paths": [], "pressure_startup": None,
             **EMPTY_ADC_VOLTAGES, **EMPTY_ADC_PIN_VOLTS,
             "live_sensor_voltages": {}, "live_sensor_zero": {},
             "adc_monitor": self.adc_monitor.snapshot(),
@@ -164,6 +186,8 @@ class AppController:
             "step_index": -1, "cycle": 0, "remaining_s": 0.0, "fault": None,
             "elapsed_s": 0.0, "run_id": None, "log": [], "recipe_name": self.recipe.name,
             "desired_flow_ml_min": self.recipe.desired_flow_ml_min,
+            "step_flow_target_ml_min": None,
+            "flow_settling": False,
             "step_name": "Ready", "start_pending": False, "manual_pending": False, "stop_pending": False}
         self.set_simulation(simulation)
 
@@ -211,7 +235,7 @@ class AppController:
         return self.snapshot["state"] == "manual_valves" or (self.manual_pending and
             any(command == "manual_valves" for command, _ in self.pending.values()))
 
-    def _request(self, command, **values):
+    def _request(self, command, *, reply_command=None, **values):
         if self.driver is None:
             raise ValueError("Connect a controller first")
         self.next_id += 1
@@ -230,30 +254,57 @@ class AppController:
             self._esp32_event("send_error", reason=str(error)[:512], **details)
             raise
         if command != "heartbeat":
-            self.pending[self.next_id] = (command, self.clock() + REQUEST_TIMEOUT_S)
+            self.pending[self.next_id] = (reply_command or command, self.clock() + REQUEST_TIMEOUT_S)
             self._esp32_event("request_queued", **details)
         return self.next_id
 
     def list_presets(self):
         recipes = copy.deepcopy(self.presets)
-        custom_directory = self.data_dir / "presets"
-        if custom_directory.exists():
-            for path in sorted(custom_directory.glob("*.json"))[:100]:
+        directories = dict.fromkeys(((self.data_dir / "presets").resolve(), self.presets_dir.resolve()))
+        for directory in directories:
+            revisions = {}
+            for path in sorted(directory.glob("*.json")):
                 try:
                     recipe = read_recipe(path)
-                    recipes[recipe.name] = recipe
+                    modified = path.stat().st_mtime_ns
                 except (ValueError, OSError):
                     continue
+                # A folder may hold both an exported copy and a saved preset.
+                if modified >= revisions.get(recipe.name, -1):
+                    revisions[recipe.name] = modified
+                    recipes[recipe.name] = recipe
         return recipes
 
     def load_recipe(self, recipe):
         if self._active():
             raise ValueError("Stop before changing a sequence")
         recipe.validate()
+        changed = recipe != self.recipe
         self.recipe = copy.deepcopy(recipe)
         self.snapshot["recipe_name"] = recipe.name
         self.snapshot["desired_flow_ml_min"] = self.recipe.desired_flow_ml_min
+        if changed:
+            self._recipe_needs_upload = True
+        if not self.simulation and not recipe.simulation_only:
+            try:
+                write_recipe(self.active_recipe_path, recipe)
+            except OSError as error:
+                self._log(f"Could not save the active sequence for next launch: {error}")
         self._log(f"Loaded {recipe.name}")
+
+    def _preload_recipe(self):
+        if (not self._recipe_needs_upload or self.snapshot["simulation"] or self.recipe.simulation_only
+                or not self.snapshot["hardware_verified"] or not self.snapshot["controller_connected"]
+                or self.last_telemetry is None or self.snapshot["state"] != "idle" or self._active()):
+            return
+        if any(command == "preload_recipe" for command, _ in self.pending.values()):
+            return
+        self._recipe_needs_upload = False
+        try:
+            # Only the acknowledgement for the explicit run upload may trigger START.
+            self._request("load_recipe", reply_command="preload_recipe", recipe=self.recipe.to_wire_dict())
+        except (OSError, RuntimeError, ValueError) as error:
+            self._log(f"Could not upload sequence to the controller: {error}")
 
     def set_desired_flow(self, value):
         if self._active():
@@ -265,10 +316,14 @@ class AppController:
 
     def save_recipe(self, path, recipe):
         write_recipe(path, recipe)
-        # Keep a separate copy available in the preset dropdown next launch.
-        import hashlib
+        if Path(path).parent.resolve() != self.presets_dir.resolve():
+            # Keep outside exports available in the preset dropdown next launch.
+            self.save_program(recipe)
+
+    def save_program(self, recipe):
+        recipe.validate()
         key = hashlib.sha256(recipe.name.encode()).hexdigest()[:16]
-        write_recipe(self.data_dir / "presets" / (key + ".json"), recipe)
+        write_recipe(self.presets_dir / (key + ".json"), recipe)
 
     def load_recipe_file(self, path):
         return read_recipe(path)
@@ -399,14 +454,17 @@ class AppController:
 
     def _reset_diagnostics(self):
         self._reported_valve_control_ready = None
+        self._set_step_flow_target(None)
         self.snapshot.update(EMPTY_PUMP_MOTION, **EMPTY_ADC_VOLTAGES, **EMPTY_ADC_PIN_VOLTS)
         self.snapshot.update(controller_mode=None, hardware_status=None, sensor_inputs={}, sensor_status={},
-            manual_pump_profile=None, pressure_startup=None,
+            profile_id=None, manual_pump_profile=None, sequence_pump_paths=[], pressure_startup=None,
             valve_control_ready=False, manual_valve_count=0, manual_valve_ids=[], valve_bits=[],
             valve_control_status="Valve-only controls unavailable", sensor_test_available=False,
             sensor_test_voltages={}, sensor_test_status="", live_sensor_voltages={}, live_sensor_zero={})
 
     def connect_balance(self, port, baud=9600, serial_format="8N1", polling=True):
+        if self.closed:
+            raise ValueError("The application is closed")
         if self.simulation:
             raise ValueError("Turn Demo mode off before connecting the balance")
         if self._active():
@@ -421,11 +479,25 @@ class AppController:
         if type(polling) is not bool:
             raise ValueError("Balance polling must be an explicit boolean")
         port = port.strip()
-        if self.driver is not None and self.driver.port == port:
+        self._check_balance_port(port)
+        self.disconnect_balance()
+        self._balance_connection = (port, baud, serial_format, polling)
+        try:
+            self._open_balance()
+        except Exception as error:
+            self._balance_connection_failed(error)
+            raise
+
+    def _check_balance_port(self, port):
+        controller_port = getattr(self.driver, "port", None)
+        if isinstance(controller_port, str) and controller_port.strip().casefold() == port.casefold():
             raise ValueError("Balance and controller need different ports")
         if self._adc_port_matches(port):
             raise ValueError("Balance and ADC sensor board need different ports")
-        self.disconnect_balance()
+
+    def _open_balance(self):
+        port, baud, serial_format, polling = self._balance_connection
+        self._check_balance_port(port)
         # The Nimbus adapter can report busy when DTR is asserted, even if
         # Windows reassigns the scale to another COM port.
         options = {"raw": True}
@@ -434,9 +506,11 @@ class AppController:
         if serial_format != "8N1":
             options["serial_format"] = serial_format
         self.balance = SerialTransport(port, baud, **options)
+        self._balance_retry_at = None
+        self._balance_open_deadline = self.clock() + BALANCE_OPEN_TIMEOUT_S
         self.balance_polling = polling
         self.snapshot["balance_polling"] = polling
-        self.snapshot["balance_status"] = "Waiting for a weight reading"
+        self.snapshot["balance_status"] = f"Opening balance {port}; waiting for a weight reading"
         self._log(f"Opening balance {port} at {baud} baud, {serial_format}")
 
     def _adc_port_matches(self, port):
@@ -512,27 +586,135 @@ class AppController:
         return True
 
     def _balance_connection_failed(self, reason):
-        reason = str(reason)[:512]
+        reason = str(reason)[:512] or "Balance disconnected"
         try:
-            self.disconnect_balance()
+            self._close_balance()
         except Exception as error:
             self._log("Could not close balance connection: " + str(error))
-        self.snapshot["balance_status"] = reason or "Balance disconnected"
-        self._log("Balance disconnected: " + (reason or "connection closed"))
+        self._log("Balance disconnected: " + reason)
+        if self._balance_connection is not None:
+            port = self._balance_connection[0]
+            self._balance_retry_at = self.clock() + BALANCE_RETRY_DELAY_S
+            self.snapshot.update(balance_reconnecting=True,
+                balance_status=f"{reason}. Retrying {port} in {BALANCE_RETRY_DELAY_S:g} s.")
+        else:
+            self.snapshot["balance_status"] = reason
 
     def disconnect_balance(self):
+        self._balance_connection = None
+        self._balance_retry_at = None
+        self.snapshot["balance_reconnecting"] = False
+        self._close_balance()
+
+    def _close_balance(self):
         balance, self.balance = self.balance, None
         try:
             close_transport(balance)
         finally:
             self.balance_port_open = False
             self.balance_polling = False
+            self._balance_open_deadline = None
+            self._balance_unanswered_polls = 0
             self.last_balance_request = None
             self.last_mass = None
             self.mass_flow.reset()
             if hasattr(self, "snapshot"):
                 self.snapshot.update(balance_connected=False, balance_status="Disconnected", mass_g=None,
                     balance_flow_ml_min=None, balance_polling=False)
+
+    def _poll_balance(self, now):
+        if self.balance is None:
+            if self._balance_retry_at is not None and now >= self._balance_retry_at:
+                try:
+                    self._open_balance()
+                except Exception as error:
+                    self._balance_connection_failed(error)
+            return
+        try:
+            packets = self.balance.poll(now)
+        except Exception as error:
+            self._balance_connection_failed(error)
+            return
+        for packet in packets:
+            if packet.get("type") == "port_open":
+                self.balance_port_open = True
+                self._balance_open_deadline = None
+                self.snapshot["balance_status"] = "Port open; waiting for a weight reading"
+            elif packet.get("type") == "mass_line":
+                try:
+                    self._accept_mass(now, parse_mass(packet["line"]))
+                except ValueError:
+                    self._log("Ignored balance line: " + packet["line"][:80])
+            elif packet.get("type") == "disconnected":
+                self._balance_connection_failed(packet.get("error") or "Balance disconnected")
+                return
+        if self._balance_open_deadline is not None and now >= self._balance_open_deadline:
+            self._balance_connection_failed("Balance port did not open")
+            return
+        if (self.balance_port_open and self.balance_polling
+                and callable(getattr(self.balance, "request_reading", None))
+                and (self.last_balance_request is None or now - self.last_balance_request >= 1)
+                and (self.last_mass is None or now - self.last_mass >= 1)):
+            if self._balance_unanswered_polls >= BALANCE_MAX_UNANSWERED_POLLS:
+                self._balance_connection_failed("Balance stopped replying to weight requests")
+                return
+            try:
+                if self._request_balance_reading(log=False):
+                    self._balance_unanswered_polls += 1
+            except Exception as error:
+                # Reading requests normally detach a failed connection themselves.
+                if self.balance is not None:
+                    self._balance_connection_failed(error)
+
+    def _set_step_flow_target(self, target, settling=False):
+        self.snapshot["step_flow_target_ml_min"] = target
+        self.snapshot["flow_settling"] = settling and target is not None
+        self.snapshot["desired_flow_ml_min"] = self.recipe.desired_flow_ml_min if target is None else target
+
+    def verified_pump_paths(self):
+        profile = self.device.get("manual_pump_profile")
+        if not self.snapshot["controller_connected"] or self.snapshot["simulation"] or not profile:
+            return []
+        paths = [profile["valves"]]
+        additional_paths = self.device.get("sequence_pump_paths")
+        if isinstance(additional_paths, list):
+            paths.extend(additional_paths[:2])
+        verified = []
+        for path in paths:
+            try:
+                valves = valve_states(path)
+            except ValueError:
+                continue
+            valve_ids = tuple(index for index, opened in enumerate(valves, 1) if opened)
+            if valve_ids and 6 not in valve_ids and valve_ids not in verified:
+                verified.append(valve_ids)
+        return verified
+
+    def flow_control_start_error(self, recipe):
+        if not recipe.uses_flow_control:
+            return None
+        if self.device.get("flow_control") is not True:
+            return "This sequence needs firmware with live flow control."
+        if not self.snapshot["simulation"]:
+            regulated_steps = [step for step in recipe.steps if (step.flow_target_ml_min or 0) > 0]
+            if regulated_steps and self.snapshot["flow_ml_min"] is None:
+                raw = self.snapshot.get("flow_adc_v")
+                if raw is not None and self.snapshot["sensor_status"].get("flow") == "out_of_range":
+                    return f"Flow sensor A1 is out of range ({raw:.4f} V)."
+                return "Wait for a live reading from the flow sensor."
+            profile = self.device.get("manual_pump_profile")
+            if regulated_steps and self.device.get("profile_id") == LAB_RIG_PROFILE_ID and not profile:
+                return "The controller did not provide a verified pump valve path."
+            if profile:
+                paths = [profile["valves"], *self.device.get("sequence_pump_paths", [])]
+                if any(list(step.valves) not in paths for step in regulated_steps):
+                    return "Use a verified pump valve path for every positive flow target."
+        return None
+
+    def requires_sequence_review(self, recipe=None):
+        return not (self.device.get("commissioned_flow_sequences") is True
+                    and (self.device.get("auto_approve_validated_programs") is True
+                         or recipe is None or recipe.flow_only))
 
     def start_run(self):
         if self._active():
@@ -544,10 +726,16 @@ class AppController:
         if self.clock() - self.last_telemetry > 2:
             raise ValueError("Controller telemetry is stale")
         if not self.snapshot["simulation"]:
-            if not self.snapshot["hardware_verified"] or not self.recipe.hardware_approved:
-                raise ValueError("Physical operation requires verified firmware and an approved recipe")
+            if not self.snapshot["hardware_verified"]:
+                raise ValueError("Physical operation requires verified firmware")
             if self.snapshot["pressure_psi"] is None:
                 raise ValueError("Physical operation requires a valid pressure reading")
+            if self.recipe.simulation_only:
+                raise ValueError("This sequence is for Demo mode.")
+            if self.requires_sequence_review(self.recipe) and not self.recipe.hardware_approved:
+                raise ValueError("This controller requires an approved recipe")
+        if error := self.flow_control_start_error(self.recipe):
+            raise ValueError(error)
         if (self.recipe.require_balance or self.settings["require_balance"]) and not self.snapshot["balance_connected"]:
             raise ValueError("This run requires a fresh balance reading")
         self.start_phase = "loading"
@@ -559,6 +747,7 @@ class AppController:
             self.start_phase = None
             self.snapshot["start_pending"] = False
             raise
+        self._recipe_needs_upload = False
 
     def stop_run(self):
         valves_only = self._valves_only()
@@ -749,7 +938,8 @@ class AppController:
 
     def _record_sample(self):
         recorded = dict(self.snapshot)
-        if not self.simulation and adc_monitor_selected(self.snapshot):
+        if (not self.simulation and self.snapshot.get("step_flow_target_ml_min") is None
+                and adc_monitor_selected(self.snapshot)):
             recorded["controller_readings"] = {key: self.snapshot.get(key) for key in
                 ("pressure_psi", "flow_ml_min", "pump_feedback_v", "flux_lmh")}
             recorded.update(adc_display_values(self.snapshot, self.settings["membrane_area_m2"]))
@@ -786,6 +976,7 @@ class AppController:
         self.manual_requested = None
         self.snapshot.update(fault=self.local_fault, state="fault", start_pending=False, manual_pending=False,
                              pressure_startup=None)
+        self._set_step_flow_target(None)
         if self.stop_pending:
             # A second fault must not replace an outstanding stop or extend
             # its deadline. Otherwise two alternating faults defeat the watchdog.
@@ -913,8 +1104,9 @@ class AppController:
                 diagnostics.update(_adc_pin_volts(packet))
                 self.device = {key: value for key, value in packet.items()
                                if key not in ("controller_mode", "hardware_status", "sensor_inputs", "sensor_status",
-                                              "manual_pump_profile", "pressure_startup", "pump_pwm", *EMPTY_ADC_VOLTAGES,
-                                              *EMPTY_ADC_PIN_VOLTS,
+                                               "profile_id", "manual_pump_profile", "sequence_pump_paths",
+                                               "pressure_startup", "pump_pwm",
+                                              *EMPTY_ADC_VOLTAGES, *EMPTY_ADC_PIN_VOLTS,
                                               "valve_control_ready", "manual_valve_count", "manual_valve_ids",
                                               "valve_bits", "valve_control_status", "sensor_test_available")}
                 self.device.update(diagnostics)
@@ -939,12 +1131,15 @@ class AppController:
                 self._esp32_event("hello_identified", firmware_version=str(packet.get("firmware_version", "unknown"))[:120],
                                   **reply_details)
                 self._log("Controller identified: " + str(packet.get("firmware_version", "unknown")))
+                self._recipe_needs_upload = True
             elif command == "read_sensor_inputs":
                 values = _adc_pin_mv(packet.get("adc_pin_mv"))
                 if values:
                     self.snapshot["sensor_test_voltages"] = values
                 else:
                     self.snapshot["sensor_test_status"] = "Invalid sensor voltage response. Retry the check."
+            elif command == "preload_recipe":
+                self._log("Controller stored a sequence in memory")
             elif command == "load_recipe" and self.start_phase == "loading":
                 self.start_phase = "starting"
                 # Use the earliest possible start, not the later ACK receipt.
@@ -964,6 +1159,7 @@ class AppController:
                 self.stop_pending = False
                 self.snapshot.update(stop_pending=False, state="fault" if self.local_fault else "idle",
                     pump_percent=0, step_index=-1, cycle=0, remaining_s=0, pressure_startup=None)
+                self._set_step_flow_target(None)
                 if self.stop_valves_only:
                     self.snapshot["valves"] = [False] * 7
                 self.stop_valves_only = False
@@ -1058,7 +1254,11 @@ class AppController:
         # this exact pending request. STOP still needs its own explicit ACK.
         if advanced_uptime and state == "manual_valves" and fault is None:
             self._accept_manual_valves_receipt(packet.get("manual_valves_receipt_id"), valves, now)
-        self.snapshot["step_name"] = self.recipe.steps[step].name if 0 <= step < len(self.recipe.steps) else "Ready"
+        active_step = (self.recipe.steps[step] if state == "running" and not self.local_fault
+                       and 0 <= step < len(self.recipe.steps) else None)
+        self.snapshot["step_name"] = active_step.name if active_step is not None else "Ready"
+        self._set_step_flow_target(active_step.flow_target_ml_min if active_step is not None else None,
+                                   packet.get("flow_settling") is True)
         if state == "fault":
             # The firmware has already applied its stop state. A local fault
             # retained over reconnect must not create a new STOP after every ACK
@@ -1156,6 +1356,9 @@ class AppController:
                     self.snapshot["sensor_test_status"] = "Sensor check timed out. Retry when the controller is responding."
                     self._log("No acknowledgement for sensor voltage check")
                     continue
+                if command == "preload_recipe":
+                    self._log("No acknowledgement for sequence upload")
+                    continue
                 if command != "hello":
                     self._abort(f"No acknowledgement for {command}")
                     break
@@ -1183,31 +1386,8 @@ class AppController:
         if self.simulation and self.driver is not None:
             self._accept_mass(now, self.driver.mass)
             self.snapshot["balance_status"] = "Connected (simulated)"
-        elif self.balance is not None:
-            balance = self.balance
-            for packet in balance.poll(now):
-                if self.balance is not balance:
-                    break
-                if packet.get("type") == "port_open":
-                    self.balance_port_open = True
-                    self.snapshot["balance_status"] = "Port open; waiting for a weight reading"
-                elif packet.get("type") == "mass_line":
-                    try:
-                        self._accept_mass(now, parse_mass(packet["line"]))
-                    except ValueError:
-                        self._log("Ignored balance line: " + packet["line"][:80])
-                elif packet.get("type") == "disconnected":
-                    self._balance_connection_failed(packet.get("error") or "Balance disconnected")
-            if (self.balance is not None and self.balance_port_open and self.balance_polling
-                    and callable(getattr(self.balance, "request_reading", None))
-                    and (self.last_balance_request is None or now - self.last_balance_request >= 1)
-                    and (self.last_mass is None or now - self.last_mass >= 1)):
-                try:
-                    self._request_balance_reading(log=False)
-                except Exception as error:
-                    # A failed request must not retain a dead worker or invent a mass.
-                    if self.balance is not None:
-                        self._balance_connection_failed(str(error))
+        elif not self.simulation:
+            self._poll_balance(now)
         if self.last_mass is not None and now-self.last_mass > 3:
             self.snapshot.update(balance_connected=False, balance_status="Weight data stale", mass_g=None, balance_flow_ml_min=None)
             self.mass_flow.reset()
@@ -1225,6 +1405,7 @@ class AppController:
             except Exception as error:
                 self._controller_disconnected(str(error))
             self.last_heartbeat = now
+        self._preload_recipe()
         flow = self.snapshot["flow_ml_min"]
         self.snapshot["flux_lmh"] = None if flow is None else flow * 0.06 / self.settings["membrane_area_m2"]
         if self.run_started is not None and self.run_id is not None:
@@ -1239,7 +1420,8 @@ class AppController:
 
     def _accept_mass(self, now, mass):
         self.last_mass = now
-        self.snapshot.update(mass_g=mass, balance_connected=True, balance_status="Connected",
+        self._balance_unanswered_polls = 0
+        self.snapshot.update(mass_g=mass, balance_connected=True, balance_reconnecting=False, balance_status="Connected",
             balance_flow_ml_min=self.mass_flow.update(now, mass, self.settings["density_g_ml"]))
 
     def list_runs(self):

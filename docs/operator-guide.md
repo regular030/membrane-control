@@ -85,21 +85,46 @@ For a real experiment, use only the lab's approved sequence and measurement
 settings. Membrane area affects flux; liquid density affects flow calculated
 from the scale. Do not change these values just to make a graph look right.
 
-## Compare desired and measured flow
+## Control flow during a sequence
 
 To set pump speed in mL/min, enter **Estimated pump flow** under **Pump settings**,
 then click **Start pump** or **Apply speed**. The estimate uses the measured
-49 mL/min at 11% and is available up to 49 mL/min. Actual flow can vary with the
-experiment. For a preset, select a row in **Sequence editor** and click
-**Set step flow**. Review the changed step before running it on the rig.
+  49 mL/min at 11% and is available up to 49 mL/min.
+
+  In **Sequence editor**, enter a **Flow target (mL/min)** for each step. The
+  updated controller uses the calibrated A1 flow sensor to adjust output toward
+  the target within ±0.5 mL/min. The first approach can add up to four
+  percentage points of pump command every 1.5 seconds. Once flow reaches or
+  crosses the band, the controller makes smaller corrections toward the target.
+  A positive step starts its hold timer after three seconds in range or after
+  four minutes if the pump is running with valid flow feedback. The controller
+  continues adjusting throughout the hold. The rig has 40 seconds from RUN to
+  establish measurable flow and stops if it loses that flow for 20 seconds.
+  At targets of 25 mL/min or less, the controller switches to smaller speed
+  changes at least ten seconds apart once flow is detected. It can hold the
+  pump speed if measured flow is already moving toward the target.
+  Consecutive steps with the same positive target and valve positions keep
+  regulating without repeating the settling period.
+  Enter 0 for a pump-off step. For an older powered step,
+  enter its intended flow target before starting. The commissioned lab firmware
+  runs flow-only sequences with the verified valve path and fresh sensor data.
+  Presets labeled Demo run with simulated devices.
+
+  Fresh A1 readings from −0.100 V to 0 V display as 0 mL/min on the lab rig.
+  The raw voltage remains visible for diagnosis.
+
+  Use **Open presets folder** in the Sequence editor to find the JSON presets.
+  The Sequence Flow launcher uses the project's `presets` folder. After copying
+  a JSON preset there, click **Refresh presets** to update the menu.
 
 Enter **Desired flow (mL/min)** on Dashboard and click **Apply target**. This
-changes only the comparison target, not the pump setting or other sequence
-edits. You can also set it in **Sequence editor**, then use **Apply sequence**.
-The value is saved with custom presets and restored when you import one.
+  sets the chart reference for fixed-speed steps. The same reference is
+  available under **Reference flow** in **Sequence editor**. Custom presets
+  retain both this reference and any per-step flow targets.
 
 The flow graph shows **Measured flow** and a separate dashed **Desired flow**
-line. Recorded samples and exported CSV files include both values; the target
+  line. Recorded samples and exported CSV files include both values, the
+  active step target, and whether the step is still settling. The target
 is not substituted for a missing measurement. Older presets start with a target
 of 0 mL/min, and older run samples export a blank target column.
 

@@ -14,6 +14,7 @@ SENSOR_STATUS_CODES = frozenset(("simulated", "not_configured", "profile_locked"
 MANUAL_VALVE_IDS = (1, 2, 3, 4, 5, 7)
 MANUAL_VALVE_BITS = (0, 1, 2, 3, 5, 6)
 LAB_PUMP_VALVES = (True, False, True, False, False, False, False)
+LAB_RIG_PROFILE_ID = "lab_rig_ads1115"
 
 
 def checked_manual_pump_profile(packet: dict) -> dict | None:
@@ -24,7 +25,8 @@ def checked_manual_pump_profile(packet: dict) -> dict | None:
         return None
     maximum = profile.get("max_percent")
     valves = profile.get("valves")
-    if (type(maximum) not in (int, float) or not 0.1 <= maximum <= 50
+    permitted_maximum = 100 if packet.get("profile_id") == LAB_RIG_PROFILE_ID else 50
+    if (type(maximum) not in (int, float) or not 0.1 <= maximum <= permitted_maximum
             or type(valves) is not list or any(type(value) is not bool for value in valves)
             or tuple(valves) != LAB_PUMP_VALVES):
         return None
@@ -33,6 +35,23 @@ def checked_manual_pump_profile(packet: dict) -> dict | None:
     if type(startup_ms) is int and 1 <= startup_ms <= 10_000:
         result["pressure_startup_ms"] = startup_ms
     return result
+
+
+def _checked_sequence_pump_paths(packet: dict, pump_profile: dict | None) -> list[list[bool]] | None:
+    """Accept only the lab profile's declared alternate paths for flow sequences."""
+    paths = packet.get("sequence_pump_paths")
+    if (pump_profile is None or packet.get("profile_id") != LAB_RIG_PROFILE_ID
+            or packet.get("flow_control") is not True or packet.get("commissioned_flow_sequences") is not True
+            or type(paths) is not list or not 1 <= len(paths) <= 2):
+        return None
+    checked = []
+    for mask in paths:
+        if (type(mask) is not list or len(mask) != len(LAB_PUMP_VALVES)
+                or any(type(value) is not bool for value in mask) or mask[5] or not any(mask)
+                or mask == pump_profile["valves"] or mask in checked):
+            return None
+        checked.append(list(mask))
+    return checked
 
 
 def checked_pressure_startup(packet: dict, pump_profile: dict | None) -> str | None:
@@ -75,9 +94,14 @@ def checked_valve_control(packet: dict) -> dict:
 def checked_controller_diagnostics(packet: dict) -> dict:
     """Copy only bounded, known optional HELLO fields."""
     result = {}
+    if packet.get("profile_id") == LAB_RIG_PROFILE_ID:
+        result["profile_id"] = LAB_RIG_PROFILE_ID
     pump_profile = checked_manual_pump_profile(packet)
     if pump_profile is not None:
         result["manual_pump_profile"] = pump_profile
+    sequence_paths = _checked_sequence_pump_paths(packet, pump_profile)
+    if sequence_paths is not None:
+        result["sequence_pump_paths"] = sequence_paths
     mode = packet.get("controller_mode")
     if (type(mode) is str and mode in ("dry_run", "physical")
             and mode == ("dry_run" if packet.get("simulation") is True else "physical")):
