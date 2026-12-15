@@ -274,7 +274,7 @@ void test_commissioned_sequence_paths_are_flow_only_and_cap_pump_speed() {
   safety.valve6Absent = true;
   safety.pumpLimits.maxPercent = 100;
   const SequencePumpPath cip{{true, true, false, false, false, false, false}, 50};
-  const SequencePumpPath backwash{{false, false, false, false, true, false, true}, 50};
+  const SequencePumpPath backwash{{false, false, false, true, true, false, false}, 50};
   safety.pumpLimits.sequencePumpPaths = {{cip, backwash}};
 
   for (const auto& path : {cip, backwash}) {
@@ -297,7 +297,7 @@ void test_commissioned_sequence_paths_are_flow_only_and_cap_pump_speed() {
     fixed.steps[0].outputs.pumpPercent = 25;
     TEST_ASSERT_EQUAL_STRING("pump_valve_path_mismatch", controller.load(fixed));
     auto unlisted = recipe;
-    unlisted.steps[0].outputs.valves[3] = true;
+    unlisted.steps[0].outputs.valves[2] = true;
     TEST_ASSERT_EQUAL_STRING("pump_valve_path_mismatch", controller.load(unlisted));
 
     TEST_ASSERT_NULL(controller.load(recipe));

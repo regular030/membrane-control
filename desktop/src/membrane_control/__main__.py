@@ -78,7 +78,11 @@ def main():
     app.setPalette(palette)
     app.setApplicationName("Membrane Control")
     app.setOrganizationName("Basu Lab")
-    controller = AppController(data_dir, simulation=args.demo, presets_dir=args.presets_dir)
+    from .recipes import lab_preset_dirs
+    # Explicit data folders keep tests and alternate installations isolated.
+    extra_dirs = () if args.data_dir else lab_preset_dirs(Path.home(), Path(sys.executable))
+    controller = AppController(data_dir, simulation=args.demo, presets_dir=args.presets_dir,
+                               extra_presets_dirs=extra_dirs)
     window = MainWindow(controller)
     def exception_handler(kind, value, traceback):
         logging.critical("Application error", exc_info=(kind, value, traceback))

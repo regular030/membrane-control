@@ -20,6 +20,35 @@ Readings save automatically during a run. Export, editing and connection
 changes are unavailable while an operation is active. Click **Stop run** and
 wait for the stopped state before exporting or changing the setup.
 
+## Open programs saved on the lab PC
+
+The Windows EXE reads these folders at startup and when you choose
+**Sequence editor → Refresh presets**.
+
+- `%LOCALAPPDATA%\BasuMembraneControl\presets` holds new saves by default.
+- `%USERPROFILE%\Documents\ChatGPT\water-ba\membrane-control-0130\presets`
+  holds the December Sequence Flow programs.
+- The app also checks the same project path under `basu-membrane-control`
+  and a `presets` folder beside the EXE.
+
+Point to a menu item to see its file path. Different programs with the same
+name appear separately. Identical copies share one entry. Use **Save as** with
+a new name to keep both versions when editing an older copy. The app restores
+the last applied non-demo sequence from `active-sequence.json` in the data folder.
+
+Use **Import JSON** for other locations, including an exported
+`*.metadata.json` file. Only the sequence is imported from run metadata.
+For a file with several programs, choose the one you want. If a file is
+skipped, check `%LOCALAPPDATA%\BasuMembraneControl\application.log`.
+Preset files must contain valid version 1 sequences and fit within 64 KiB.
+For older powered steps, point to **Set target** to see the original pump
+percentage and enter a reviewed flow in mL/min before starting.
+
+The Fouling sequence uses **V4 and V5** for backwash. When an older Fouling
+or Backwash sequence uses V5/V7 or V6/V7, choose **Use V4 + V5 for backwash**
+in the editor. Review the change and use **Save as** to keep the old file.
+The connected controller must also report this valve combination.
+
 ## Understand the screen
 
 Normal firmware **0.1.16** supports the six confirmed valves **V1-V5 and V7**,

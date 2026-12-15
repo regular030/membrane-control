@@ -42,7 +42,7 @@ are displayed as their actual ADC voltage.
 The lab operator confirmed the V1/V3 water circuit at full pump command. Manual
 and flow-controlled pumping can reach 100% with V1 and V3 open and all other
 valves off. The converter settles for 1500 ms before closing RUN.
-The lab also tested V1/V2 for CIP and V5/V7 for backwash. Flow-controlled
+The lab profile uses V1/V2 for CIP and V4/V5 for backwash. Flow-controlled
 sequence steps can use these two additional routes with a 50% pump command
 ceiling per route. The rig presets pause the pump before changing routes.
 Stop opens RUN, sets pump speed to zero and turns all six valve outputs off.

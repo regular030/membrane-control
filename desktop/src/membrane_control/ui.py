@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from .models import MAX_FLOW_TARGET_ML_MIN, MAX_STEPS, Recipe, Step
+from .models import BACKWASH_VALVES, MAX_FLOW_TARGET_ML_MIN, MAX_STEPS, Recipe, Step, legacy_backwash
+from .recipes import read_recipes
 from .adc_display import adc_display_readings, adc_display_values, adc_monitor_selected
 from .bluetooth_pairing import BluetoothPairingWindow
 from .connection_diagnostics import connection_diagnostics
@@ -560,6 +561,9 @@ class MainWindow(QMainWindow):
         self.save_program_button = _button("Save program", self._save_program, "primaryButton")
         programs.addWidget(self.new_program_button)
         programs.addWidget(self.save_program_button)
+        self.backwash_button = _button("Use V4 + V5 for backwash", self._update_backwash)
+        self.backwash_button.hide()
+        programs.addWidget(self.backwash_button)
         programs.addStretch()
         layout.addLayout(programs)
         form = QGridLayout()
@@ -626,7 +630,7 @@ class MainWindow(QMainWindow):
         self.program_valve_paths.hide()
         layout.addWidget(self.program_valve_paths)
         row = QHBoxLayout()
-        self._editor_edit_buttons = []
+        self._editor_edit_buttons = [self.backwash_button]
         for text, callback in [("Add step", self._add_step), ("Remove step", self._remove_step), ("Move up", lambda: self._move_step(-1)), ("Move down", lambda: self._move_step(1))]:
             button = _button(text, callback)
             self._editor_edit_buttons.append(button)
@@ -929,16 +933,20 @@ class MainWindow(QMainWindow):
         try:
             self._presets = self.controller.list_presets()
             with QSignalBlocker(self.preset_combo):
-                previous = self.preset_combo.currentData()
                 self.preset_combo.clear()
                 for name in self._presets:
-                    label = name[:-5] + "  |  demo template" if name.lower().endswith(" demo") else name + "  |  custom"
+                    source = self.controller.preset_sources.get(name)
+                    label = name + ("  |  custom" if source else "  |  built-in")
+                    if self._presets[name].simulation_only:
+                        label = name.removesuffix(" demo") + "  |  demo template"
                     self.preset_combo.addItem(label, name)
-                old_index = self.preset_combo.findData(previous)
-                if old_index >= 0:
-                    self.preset_combo.setCurrentIndex(old_index)
-                elif self._editor_recipe is not None:
+                    if source:
+                        self.preset_combo.setItemData(self.preset_combo.count() - 1, str(source), Qt.ItemDataRole.ToolTipRole)
+                if self._editor_recipe is not None:
                     self._show_recipe_in_dropdown(self._editor_recipe)
+            errors = self.controller.preset_errors
+            if errors:
+                self.statusBar().showMessage(f"Skipped {len(errors)} preset(s). {errors[0]}", 15000)
         except Exception as exc:
             self.statusBar().showMessage(f"Presets unavailable: {exc}")
 
@@ -982,7 +990,8 @@ class MainWindow(QMainWindow):
             for index in range(self.preset_combo.count() - 1, -1, -1):
                 if str(self.preset_combo.itemData(index)).startswith("__current__:"):
                     self.preset_combo.removeItem(index)
-            index = self.preset_combo.findData(recipe.name)
+            key = next((name for name, item in self._presets.items() if item == recipe), None)
+            index = self.preset_combo.findData(key) if key is not None else -1
             if index < 0:
                 self.preset_combo.addItem(recipe.name + "  |  current sequence", "__current__:" + recipe.name)
                 index = self.preset_combo.count() - 1
@@ -991,7 +1000,8 @@ class MainWindow(QMainWindow):
     def _populate_steps(self, steps: list[dict]):
         self.steps_table.setRowCount(0)
         # Seven wire-format slots remain readable for old files; this rig has six.
-        self.steps_table.setColumnHidden(7, True)  # V6 is absent.
+        # Let the operator clear a saved V6 selection on an older rig file.
+        self.steps_table.setColumnHidden(7, not any(step["valves"][5] for step in steps))
         self.steps_table.setColumnHidden(8, False)  # V7 is installed.
         for row, step in enumerate(steps):
             self.steps_table.insertRow(row)
@@ -1010,6 +1020,10 @@ class MainWindow(QMainWindow):
                 cell_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 check = QCheckBox()
                 check.setChecked(bool(step["valves"][valve]))
+                if valve == 5:
+                    check.setEnabled(check.isChecked())
+                    check.toggled.connect(check.setEnabled)
+                check.toggled.connect(lambda _: self.recipe_approved.setChecked(False))
                 check.setAccessibleName(f"Step {row + 1} valve {valve + 1} commanded on")
                 cell_layout.addWidget(check)
                 self.steps_table.setCellWidget(row, valve + 2, holder)
@@ -1019,20 +1033,37 @@ class MainWindow(QMainWindow):
             flow.setAccessibleName(f"Step {row + 1} flow target millilitres per minute")
             target = step.get("flow_target_ml_min")
             pump = step.get("pump_percent", 0)
+            if target is None and pump == 0:
+                flow.setProperty("legacyStop", True)
             if target is None and pump > 0:
                 flow.setProperty("legacyPumpPercent", pump)
                 flow.setRange(-0.01, MAX_FLOW_TARGET_ML_MIN)
                 flow.setSpecialValueText("Set target")
-                flow.setToolTip("Enter a flow target in mL/min for this older step.")
+                flow.setToolTip(f"Saved pump setting: {pump:g}%. Enter a flow target in mL/min for this older step.")
                 flow.setValue(flow.minimum())
             else:
                 flow.setRange(0, MAX_FLOW_TARGET_ML_MIN)
                 flow.setValue(target or 0)
             flow.valueChanged.connect(lambda _: self.recipe_approved.setChecked(False))
             self.steps_table.setCellWidget(row, 9, flow)
+        self.backwash_button.setVisible(any(
+            legacy_backwash(self.recipe_name.text(), step["name"], step["valves"]) for step in steps))
         self._update_editor_duration()
         if self._zoom is not None:
             self._zoom.register_tree(self.steps_table)
+
+    def _update_backwash(self):
+        for row in range(self.steps_table.rowCount()):
+            boxes = [self.steps_table.cellWidget(row, col).findChild(QCheckBox) for col in range(2, 9)]
+            name = self.steps_table.item(row, 0).text()
+            if legacy_backwash(self.recipe_name.text(), name, [box.isChecked() for box in boxes]):
+                for box, enabled in zip(boxes, BACKWASH_VALVES):
+                    box.setChecked(enabled)
+        self.steps_table.setColumnHidden(7, not any(self.steps_table.cellWidget(row, 7).findChild(
+            QCheckBox).isChecked() for row in range(self.steps_table.rowCount())))
+        self.backwash_button.hide()
+        self._update_editor_duration()
+        self.statusBar().showMessage("Review V4 + V5 in the editor. Use Save as to keep the original file.", 10000)
 
     def _step_data(self) -> list[dict]:
         rows = []
@@ -1043,6 +1074,8 @@ class MainWindow(QMainWindow):
             flow = self.steps_table.cellWidget(row, 9)
             output = ({"pump_percent": flow.property("legacyPumpPercent")} if flow.value() < 0
                       else {"flow_target_ml_min": flow.value()})
+            if flow.value() == 0 and flow.property("legacyStop"):
+                output = {"pump_percent": 0}
             rows.append({
                 "name": name_item.text().strip() if name_item else "",
                 "duration_s": self.steps_table.cellWidget(row, 1).value(),
@@ -1054,7 +1087,9 @@ class MainWindow(QMainWindow):
     def _collect_recipe(self) -> Recipe:
         steps = self._step_data()
         for step in steps:
-            if "pump_percent" in step:
+            if legacy_backwash(self.recipe_name.text(), step["name"], step["valves"]):
+                raise ValueError("Review the older backwash route. Use V4 + V5 for backwash.")
+            if step.get("pump_percent", 0) > 0:
                 raise ValueError(f"Enter a flow target for {step['name']}.")
         recipe = Recipe.from_dict({
             "schema_version": 1,
@@ -1193,10 +1228,18 @@ class MainWindow(QMainWindow):
         if not path:
             return
         def load():
-            recipe = self.controller.load_recipe_file(path)
+            programs = read_recipes(path)
+            recipe = programs[0]
+            if len(programs) > 1:
+                choices = [f"{i}. {item.name}" for i, item in enumerate(programs, 1)]
+                choice, confirmed = QInputDialog.getItem(self, "Import JSON", "Sequence", choices, 0, False)
+                if not confirmed:
+                    return
+                recipe = programs[choices.index(choice)]
             self.controller.load_recipe(recipe)
             self._populate_recipe(recipe)
-        self._action(load, "Recipe imported and applied")
+            self.statusBar().showMessage("Recipe imported and applied", 6000)
+        self._action(load)
 
     def _start_run(self):
         def start():

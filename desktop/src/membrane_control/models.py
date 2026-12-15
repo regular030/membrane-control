@@ -9,6 +9,16 @@ VALVE_COUNT = 7
 MAX_STEPS = 32
 MAX_RUN_SECONDS = 604800
 MAX_FLOW_TARGET_ML_MIN = 105.0
+BACKWASH_VALVES = (False, False, False, True, True, False, False)
+
+
+def legacy_backwash(program, step, valves):
+    """Only identify the old two-valve backwash routes in named lab sequences."""
+    names = f"{program} {step}".casefold().replace(" ", "").replace("-", "")
+    return ("backwash" in names or "fouling" in names) and tuple(valves) in (
+        (False, False, False, False, True, False, True),
+        (False, False, False, False, False, True, True),
+    )
 
 
 def number(value: Any, name: str, low: float, high: float) -> float:
@@ -134,6 +144,10 @@ class Recipe:
     @property
     def duration_s(self) -> float:
         return sum(s.duration_s for s in self.steps) * self.repeat
+
+    @property
+    def needs_backwash_review(self) -> bool:
+        return any(legacy_backwash(self.name, s.name, s.valves) for s in self.steps)
 
     @property
     def uses_flow_control(self) -> bool:

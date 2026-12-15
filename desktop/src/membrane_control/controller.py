@@ -18,7 +18,7 @@ from .device_status import (
 )
 from .esp32_link_log import Esp32LinkLog
 from .models import Recipe, number, valve_states
-from .recipes import built_in_recipes, read_recipe, write_recipe
+from .recipes import built_in_recipes, read_recipe, read_recipes, write_recipe
 from .storage import RunStore
 from .transport import SerialTransport, Simulator, close_transport
 
@@ -100,12 +100,16 @@ def _pump_motion_fields(packet):
 
 
 class AppController:
-    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True, presets_dir=None):
+    def __init__(self, data_dir, clock=time.monotonic, *, simulation=True, presets_dir=None,
+                 extra_presets_dirs=()):
         self.clock = clock
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.presets_dir = Path(presets_dir).resolve() if presets_dir is not None else self.data_dir / "presets"
         self.presets_dir.mkdir(parents=True, exist_ok=True)
+        self.extra_presets_dirs = tuple(Path(p) for p in extra_presets_dirs)
+        self.preset_errors = []
+        self.preset_sources = {}
         self.store = RunStore(self.data_dir)
         self.settings = dict(DEFAULT_SETTINGS)
         self.log = deque(maxlen=100)
@@ -116,15 +120,16 @@ class AppController:
         self.settings_path = self.data_dir / "settings.json"
         if self.settings_path.exists():
             try:
-                loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                loaded = json.loads(self.settings_path.read_bytes())
                 self.settings = self._checked_settings({**self.settings, **loaded})
-            except (ValueError, TypeError, OSError):
+            except (ValueError, TypeError, OSError, RecursionError):
                 self.log.append("Saved settings could not be read; using documented defaults")
         self.presets = built_in_recipes()
         self.active_recipe_path = self.data_dir / "active-sequence.json"
         default_recipe = next(iter(self.presets.values()))
         if not simulation:
-            default_recipe = self.list_presets().get("CWF water test", default_recipe)
+            # Discovery alone must not change which sequence is sent on connection.
+            default_recipe = self.list_presets(include_extra=False).get("CWF water test", default_recipe)
             if self.active_recipe_path.is_file():
                 try:
                     previous_recipe = read_recipe(self.active_recipe_path)
@@ -258,21 +263,56 @@ class AppController:
             self._esp32_event("request_queued", **details)
         return self.next_id
 
-    def list_presets(self):
-        recipes = copy.deepcopy(self.presets)
-        directories = dict.fromkeys(((self.data_dir / "presets").resolve(), self.presets_dir.resolve()))
-        for directory in directories:
-            revisions = {}
-            for path in sorted(directory.glob("*.json")):
+    def list_presets(self, *, include_extra=True):
+        """Preserve the configured folder's precedence without hiding older programs."""
+        self.preset_errors = []
+        self.preset_sources = {}
+        versions = {name: [] for name in self.presets}
+        directories = [self.presets_dir, self.data_dir / "presets"]
+        if include_extra:
+            directories.extend(self.extra_presets_dirs)
+        loaded = 0
+        for directory in dict.fromkeys(p.absolute() for p in directories):
+            try:
+                paths = sorted(p for p in directory.iterdir() if p.suffix.lower() == ".json")
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                self.preset_errors.append(f"{directory}: {exc}")
+                continue
+            records = []
+            for path in paths:
                 try:
-                    recipe = read_recipe(path)
-                    modified = path.stat().st_mtime_ns
-                except (ValueError, OSError):
+                    records.append((path.stat().st_mtime_ns, path, read_recipes(path)))
+                except (ValueError, OSError) as exc:
+                    self.preset_errors.append(f"{path}: {exc}")
+            loaded += len(records)
+            for _, path, programs in sorted(records, reverse=True):
+                for recipe in programs:
+                    versions.setdefault(recipe.name, []).append((recipe, path))
+        for name, recipe in self.presets.items():
+            versions[name].append((copy.deepcopy(recipe), None))
+
+        recipes = {}
+        for name, entries in versions.items():
+            seen = []
+            for recipe, path in entries:
+                if recipe in seen:
                     continue
-                # A folder may hold both an exported copy and a saved preset.
-                if modified >= revisions.get(recipe.name, -1):
-                    revisions[recipe.name] = modified
-                    recipes[recipe.name] = recipe
+                key = name
+                if seen:
+                    source = path.name if path else "built-in"
+                    key = f"{name} [{source}]"
+                    suffix = 2
+                    while key in versions or key in recipes:
+                        key = f"{name} [{source} {suffix}]"
+                        suffix += 1
+                recipes[key] = recipe
+                self.preset_sources[key] = path
+                seen.append(recipe)
+        logging.info("Preset scan loaded %d JSON files, skipped %d", loaded, len(self.preset_errors))
+        for error in self.preset_errors:
+            logging.warning("Skipped preset %s", error)
         return recipes
 
     def load_recipe(self, recipe):
@@ -296,6 +336,8 @@ class AppController:
         if (not self._recipe_needs_upload or self.snapshot["simulation"] or self.recipe.simulation_only
                 or not self.snapshot["hardware_verified"] or not self.snapshot["controller_connected"]
                 or self.last_telemetry is None or self.snapshot["state"] != "idle" or self._active()):
+            return
+        if self.recipe.needs_backwash_review:
             return
         if any(command == "preload_recipe" for command, _ in self.pending.values()):
             return
@@ -691,6 +733,8 @@ class AppController:
         return verified
 
     def flow_control_start_error(self, recipe):
+        if recipe.needs_backwash_review:
+            return "Review the older backwash route in Sequence editor. Use V4 + V5 for backwash."
         if not recipe.uses_flow_control:
             return None
         if self.device.get("flow_control") is not True:

@@ -574,7 +574,7 @@ void test_sequence_path_switch_opens_run_before_latching_the_new_valves() {
   config.valveBits = {{0, 1, 2, 3, 5, -1, 6}};
   config.pumpLimits.requiredValves = std::array<bool, kValveCount>{{true, false, true, false, false, false, false}};
   const SequencePumpPath cip{{true, true, false, false, false, false, false}, 50};
-  const SequencePumpPath backwash{{false, false, false, false, true, false, true}, 50};
+  const SequencePumpPath backwash{{false, false, false, true, true, false, false}, 50};
   config.pumpLimits.sequencePumpPaths = {{cip, backwash}};
   Hardware hardware(config, false);
   TEST_ASSERT_TRUE(hardware.begin());
@@ -591,12 +591,12 @@ void test_sequence_path_switch_opens_run_before_latching_the_new_valves() {
   const auto words = latchedWords();
   TEST_ASSERT_EQUAL(2, words.size());
   TEST_ASSERT_EQUAL_HEX16(0x0003, words[0].word);
-  TEST_ASSERT_EQUAL_HEX16(0x0060, words[1].word);
+  TEST_ASSERT_EQUAL_HEX16(0x0028, words[1].word);
   TEST_ASSERT_TRUE(words[1].sequence < fake::ledcEvents.front().sequence);
   TEST_ASSERT_TRUE(hardware.apply(reversing, 1200, true, false, true));
   TEST_ASSERT_FALSE(hardware.pumpRunContactCommanded());
   TEST_ASSERT_TRUE(hardware.apply(reversing, 1201, true, false, true));
-  TEST_ASSERT_EQUAL_HEX16(0x8060, latchedWords().back().word);
+  TEST_ASSERT_EQUAL_HEX16(0x8028, latchedWords().back().word);
 
   TEST_ASSERT_FALSE(hardware.apply({backwash.valves, 50.01}, 1202, true, true, true));
   TEST_ASSERT_EQUAL_STRING("pump_percent_exceeds_profile_limit", hardware.error());

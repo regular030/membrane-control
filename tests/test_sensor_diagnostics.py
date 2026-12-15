@@ -84,7 +84,7 @@ def diagnostics():
 
 
 V1_V2_PATH = [True, True, False, False, False, False, False]
-V5_V7_PATH = [False, False, False, False, True, False, True]
+V4_V5_PATH = [False, False, False, True, True, False, False]
 UNDECLARED_PATH = [True, False, False, True, False, False, False]
 
 
@@ -97,17 +97,17 @@ def commissioned_flow_profile(**overrides):
 
 def test_sequence_tracks_advertised_paths_without_changing_manual_pump(app):
     controller, clock = app
-    packet = hello(controller, clock, **commissioned_flow_profile(sequence_pump_paths=[V1_V2_PATH[:], V5_V7_PATH[:]]))
+    packet = hello(controller, clock, **commissioned_flow_profile(sequence_pump_paths=[V1_V2_PATH[:], V4_V5_PATH[:]]))
     packet["sequence_pump_paths"][0][0] = False
     telemetry(controller, clock, hardware_verified=True, pressure_psi=1.0, flow_ml_min=10.0)
-    assert controller.device["sequence_pump_paths"] == [V1_V2_PATH, V5_V7_PATH]
+    assert controller.device["sequence_pump_paths"] == [V1_V2_PATH, V4_V5_PATH]
     with pytest.raises(ValueError, match="requires V1 and V3"):
-        controller.set_manual(V5_V7_PATH, 10)
+        controller.set_manual(V4_V5_PATH, 10)
 
     recipe = Recipe(steps=[Step("Open", valves=UNDECLARED_PATH, flow_target_ml_min=0),
                            Step("Filtration", valves=LAB_PUMP_VALVES, flow_target_ml_min=10),
                            Step("Alternate", valves=V1_V2_PATH, flow_target_ml_min=10),
-                           Step("Backwash", valves=V5_V7_PATH, flow_target_ml_min=10)])
+                           Step("Backwash", valves=V4_V5_PATH, flow_target_ml_min=10)])
     controller.load_recipe(recipe)
     controller.start_run()
     assert controller.driver.sent[-1]["cmd"] == "load_recipe"
@@ -117,25 +117,25 @@ def test_sequence_tracks_advertised_paths_without_changing_manual_pump(app):
 @pytest.mark.parametrize("fields", [
     {},
     {"sequence_pump_paths": [V1_V2_PATH]},
-    {"sequence_pump_paths": [V5_V7_PATH], "profile_id": "other",
+    {"sequence_pump_paths": [V4_V5_PATH], "profile_id": "other",
      "manual_pump_profile": {"max_percent": 50, "valves": list(LAB_PUMP_VALVES)}},
-    {"sequence_pump_paths": [V5_V7_PATH], "hardware_verified": False},
-    {"sequence_pump_paths": [V5_V7_PATH], "commissioned_flow_sequences": False},
-    {"sequence_pump_paths": [V5_V7_PATH], "flow_control": 1},
-    {"sequence_pump_paths": [V5_V7_PATH], "manual_pump_profile": None},
-    {"sequence_pump_paths": [V5_V7_PATH, [True] * 7]},
-    {"sequence_pump_paths": [V5_V7_PATH, [False] * 7]},
-    {"sequence_pump_paths": [V5_V7_PATH, [True, True, False, False, 0, False, False]]},
-    {"sequence_pump_paths": [V5_V7_PATH, V5_V7_PATH]},
-    {"sequence_pump_paths": [V5_V7_PATH, list(LAB_PUMP_VALVES)]},
-    {"sequence_pump_paths": [V5_V7_PATH, V1_V2_PATH, UNDECLARED_PATH]},
+    {"sequence_pump_paths": [V4_V5_PATH], "hardware_verified": False},
+    {"sequence_pump_paths": [V4_V5_PATH], "commissioned_flow_sequences": False},
+    {"sequence_pump_paths": [V4_V5_PATH], "flow_control": 1},
+    {"sequence_pump_paths": [V4_V5_PATH], "manual_pump_profile": None},
+    {"sequence_pump_paths": [V4_V5_PATH, [True] * 7]},
+    {"sequence_pump_paths": [V4_V5_PATH, [False] * 7]},
+    {"sequence_pump_paths": [V4_V5_PATH, [True, True, False, False, 0, False, False]]},
+    {"sequence_pump_paths": [V4_V5_PATH, V4_V5_PATH]},
+    {"sequence_pump_paths": [V4_V5_PATH, list(LAB_PUMP_VALVES)]},
+    {"sequence_pump_paths": [V4_V5_PATH, V1_V2_PATH, UNDECLARED_PATH]},
 ])
 def test_sequence_rejects_missing_or_untrusted_alternate_path(app, fields):
     controller, clock = app
     hello(controller, clock, **commissioned_flow_profile(**fields))
     telemetry(controller, clock, hardware_verified=fields.get("hardware_verified", True),
               pressure_psi=1.0, flow_ml_min=10.0)
-    recipe = Recipe(hardware_approved=True, steps=[Step("Backwash", valves=V5_V7_PATH, flow_target_ml_min=10)])
+    recipe = Recipe(hardware_approved=True, steps=[Step("Backwash", valves=V4_V5_PATH, flow_target_ml_min=10)])
     controller.load_recipe(recipe)
     with pytest.raises(ValueError, match="verified pump valve path|verified firmware|firmware with live flow control"):
         controller.start_run()
