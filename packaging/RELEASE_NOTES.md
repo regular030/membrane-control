@@ -1,10 +1,12 @@
-Membrane Control 0.1.30 adds estimated flow entry, a clean-water flux test preset and explicit balance connection controls.
+Membrane Control 0.1.31 includes the December 10 sequence editor, timed flow settling, balance recovery and support for existing lab presets.
 
 Developed for **Dr. Onita Basu's lab at Carleton University**.
 
-- Enter an estimated pump flow on the Dashboard or for a step in the Sequence editor. The estimate uses the measured 49 mL/min at 11% and covers up to 49 mL/min.
-- Select **CWF water test** to load the lab's reviewed V1/V3 clean-water sequence.
-- The balance serial port stays closed at startup. Connect explicitly when weighing is needed and use Disconnect to release the port even if no readings have arrived.
-- The lab's ADS1115 profile reads pressure on A0 and drives pump PWM on IO23. It accepts near-zero pressure input down to −6 mV and enforces the existing 80 psi firmware cutoff.
+- Fouling backwash uses V4 and V5. Older V5/V7 and V6/V7 backwash steps can be updated in the editor without rewriting the original file.
+- The Windows installer includes the live operator app, Bluetooth pairing and USB driver help. It runs offline and leaves existing controller firmware unchanged. Simulation and test tools are excluded from the release.
+- The Windows app checks local app data, the December launcher folder and the presets folder beside the EXE. It keeps distinct same-name programs available.
+- Import version 1 sequences, JSON collections or the sequence from an exported run. Review older percentage-based pump steps and enter their flow targets before starting.
+- Use **Refresh presets** after adding files. Skipped files are logged in the operator data folder.
+- Check controller compatibility, sensor readings and valve selections before a physical run. The EXE does not flash the controller.
 
-[Installation instructions](https://github.com/regular030/membrane-control/blob/v0.1.30/docs/installation.md)
+[Operator guide](https://github.com/regular030/membrane-control/blob/main/docs/operator-guide.md)

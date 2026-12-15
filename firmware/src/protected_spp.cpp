@@ -130,23 +130,28 @@ void transmit(void*) {
     if (xQueueReceive(outgoing, &frame, pdMS_TO_TICKS(10)) != pdTRUE) continue;
 
     const TickType_t started = xTaskGetTickCount();
-    for (;;) {
+    std::size_t offset = 0;
+    while (offset < frame.length) {
+      const auto chunk = std::min(frame.length - offset, std::size_t{ESP_SPP_MAX_MTU});
       portENTER_CRITICAL(&lock);
       const bool sessionCurrent = link.current(frame.token);
       const bool ready = sessionCurrent && !writing && !congested;
       if (ready) {
         callingSdk = writing = true;
-        writingLength = frame.length;
+        writingLength = chunk;
       }
       portEXIT_CRITICAL(&lock);
       if (!sessionCurrent) break;
       if (ready) {
-        const esp_err_t result = esp_spp_write(frame.token.handle, frame.length, frame.bytes.data());
+        const esp_err_t result = esp_spp_write(frame.token.handle, chunk, frame.bytes.data() + offset);
         portENTER_CRITICAL(&lock);
         callingSdk = false;
         if (result != ESP_OK) invalidateLocked(frame.token);
         portEXIT_CRITICAL(&lock);
-        break;
+        if (result != ESP_OK) break;
+        // The next chunk waits for WRITE_EVT and congestion clearance on this same link.
+        offset += chunk;
+        continue;
       }
       if (xTaskGetTickCount() - started >= kWriteTimeout) {
         invalidate(frame.token);

@@ -82,7 +82,7 @@ threshold is about **0.80084 V at A0**. Flow is **100 mL/min per ADC volt**
 after division. Pump feedback is **five times A2 volts**, reported in drive
 volts. The former native-ADC 100 mV minimum is not used by this ADS1115 profile.
 
-The lab profile caps the pump command at 50% and requires exactly V1 and
+The lab profile allows pump commands up to 100% and requires exactly V1 and
 V3 for every positive command. Use **Start pump** for manual control. The
 app sends the required valve path with the pump command. For an automated
 run, select **CWF water test** from the dashboard preset picker.

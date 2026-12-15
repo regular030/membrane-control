@@ -29,7 +29,7 @@ internal static class SetupBootstrap
             }
             try { Console.Title = "Membrane Control Setup"; }
             catch (IOException) { /* Headless build/test runners may have no console. */ }
-            Console.WriteLine("Membrane Control setup: app, Python and ESP32 build tools.");
+            if (!plan) Console.WriteLine("Installing Membrane Control and device connection helpers.");
             if (!Environment.Is64BitOperatingSystem || !Environment.Is64BitProcess)
                 throw new InvalidOperationException("Use a Windows x64 PC for this installer.");
             temporary = Path.Combine(Path.GetTempPath(), "MembraneControl-Setup-" + Guid.NewGuid().ToString("N"));

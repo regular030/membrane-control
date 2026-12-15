@@ -221,7 +221,8 @@ def test_step_name_exports_and_old_records_remain_compatible(tmp_path):
     store = RunStore(tmp_path)
     try:
         run_id = store.start(Recipe(), {}, {})
-        store.sample(run_id, {"step_name": "Backwash", "mass_g": None, "valves": [False] * 7})
+        store.sample(run_id, {"step_name": "Backwash", "mass_g": None, "valves": [False] * 7,
+                              "step_flow_target_ml_min": 35.5, "flow_settling": True})
         with store.connection:
             store.connection.execute(
                 "INSERT INTO samples(run_id,time_utc,payload_json) VALUES(?,?,?)",
@@ -230,10 +231,14 @@ def test_step_name_exports_and_old_records_remain_compatible(tmp_path):
         store.export(output, run_id)
         with output.open(encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            assert reader.fieldnames[-6:] == ["step_name", "sensor_source", "sensor_estimated",
-                                              "pressure_adc_v", "flow_adc_v", "pump_feedback_adc_v"]
+            assert reader.fieldnames[-8:] == ["step_name", "sensor_source", "sensor_estimated",
+                                              "pressure_adc_v", "flow_adc_v", "pump_feedback_adc_v",
+                                              "step_flow_target_ml_min", "flow_settling"]
             exported = list(reader)
         assert exported[0]["step_name"] == "Backwash"
+        assert exported[0]["step_flow_target_ml_min"] == "35.5"
+        assert exported[0]["flow_settling"] == "True"
+        assert exported[1]["step_flow_target_ml_min"] == exported[1]["flow_settling"] == ""
         assert exported[0]["mass_g"] == ""
         assert exported[1]["step_name"] == ""
         assert exported[1]["mass_g"] == "5"

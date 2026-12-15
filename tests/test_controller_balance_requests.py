@@ -1,7 +1,9 @@
 """Scale connection choices and bounded read-only requests use fake ports only."""
 import pytest
 
-from membrane_control.controller import AppController
+from membrane_control.controller import (
+    AppController, BALANCE_MAX_UNANSWERED_POLLS, BALANCE_OPEN_TIMEOUT_S, BALANCE_RETRY_DELAY_S,
+)
 
 
 class Clock:
@@ -198,9 +200,9 @@ def test_disabled_polling_still_accepts_weights_and_has_explicit_request(app):
     assert controller.snapshot["balance_connected"]
 
 
-def test_original_scale_disconnect_error_is_preserved_and_polling_stops(app):
+def test_disconnect_reopens_selected_scale_and_waits_for_a_fresh_weight(app):
     controller, clock = app
-    balance = open_balance(controller)
+    balance = open_balance(controller, baud=4800, serial_format="7E1")
     balance.events.append({"type": "mass_line", "line": "+1.000 g"})
     controller.tick()
     reason = "Access denied: fake scale port was closed"
@@ -209,14 +211,30 @@ def test_original_scale_disconnect_error_is_preserved_and_polling_stops(app):
     controller.tick()
     requests = balance.requests
     assert controller.balance is None and balance.closed
-    assert controller.snapshot["balance_status"] == reason
+    assert reason in controller.snapshot["balance_status"]
+    assert controller.snapshot["balance_reconnecting"]
     assert controller.snapshot["mass_g"] is None
     assert not controller.snapshot["balance_connected"]
-    for _ in range(10):
-        clock.now += 10
-        controller.tick()
+    clock.now += BALANCE_RETRY_DELAY_S / 2
+    controller.tick()
+    assert controller.balance is None
+    clock.now += BALANCE_RETRY_DELAY_S / 2
+    controller.tick()
+    reopened = controller.balance
+    assert reopened is not balance
+    assert (reopened.port, reopened.baud, reopened.options) == (balance.port, 4800, {"serial_format": "7E1"})
     assert balance.requests == requests
-    assert controller.snapshot["balance_status"] == reason
+    assert not controller.snapshot["balance_connected"]
+    reopened.events.append({"type": "port_open"})
+    controller.tick()
+    assert not controller.snapshot["balance_connected"]
+    assert reopened.requests == 1
+    reopened.events.append({"type": "mass_line", "line": "+2.000 g"})
+    controller.tick()
+    assert controller.snapshot["balance_connected"]
+    assert controller.snapshot["mass_g"] == 2
+    assert controller.snapshot["balance_flow_ml_min"] is None
+    assert not controller.snapshot["balance_reconnecting"]
 
 
 def test_failed_request_detaches_dead_scale_without_fake_weight_or_controller_fault(app):
@@ -226,19 +244,99 @@ def test_failed_request_detaches_dead_scale_without_fake_weight_or_controller_fa
     clock.now += 1
     controller.tick()
     assert controller.balance is None and balance.closed
-    assert controller.snapshot["balance_status"] == balance.error
+    assert balance.error in controller.snapshot["balance_status"]
     assert controller.local_fault is None
     assert controller.snapshot["mass_g"] is None
 
 
 def test_explicit_request_failure_is_reported_and_releases_scale(app):
-    controller, _ = app
+    controller, clock = app
     balance = open_balance(controller, polling=False)
     balance.error = "Fake scale disconnected"
     with pytest.raises(RuntimeError, match="Fake scale disconnected"):
         controller.request_balance_reading()
     assert controller.balance is None and balance.closed
-    assert controller.snapshot["balance_status"] == balance.error
+    assert balance.error in controller.snapshot["balance_status"]
+    clock.now += BALANCE_RETRY_DELAY_S
+    controller.tick()
+    controller.balance.events.append({"type": "port_open"})
+    controller.tick()
+    assert controller.balance.requests == 0
+    assert not controller.snapshot["balance_polling"]
+
+
+def test_open_timeout_retires_incomplete_scale_handle_before_retry(app):
+    controller, clock = app
+    controller.connect_balance("FAKE-SCALE")
+    balance = controller.balance
+    clock.now += BALANCE_OPEN_TIMEOUT_S
+    controller.tick()
+    assert balance.closed and controller.balance is None
+    assert "did not open" in controller.snapshot["balance_status"]
+    clock.now += BALANCE_RETRY_DELAY_S
+    controller.tick()
+    assert controller.balance is not None and controller.balance is not balance
+
+
+def test_silent_polled_scale_reopens_without_inventing_a_weight(app):
+    controller, clock = app
+    balance = open_balance(controller)
+    for _ in range(BALANCE_MAX_UNANSWERED_POLLS - 1):
+        clock.now += 1
+        controller.tick()
+    assert controller.balance is balance and balance.requests == BALANCE_MAX_UNANSWERED_POLLS
+    clock.now += 1
+    controller.tick()
+    assert balance.closed and controller.balance is None
+    assert "stopped replying" in controller.snapshot["balance_status"]
+    assert controller.snapshot["mass_g"] is None
+
+
+@pytest.mark.parametrize("action", ["disconnect", "demo"])
+def test_cancelled_scale_retry_never_reclaims_port(app, action):
+    controller, clock = app
+    balance = open_balance(controller)
+    balance.events.append({"type": "disconnected", "error": "Scale unplugged"})
+    controller.tick()
+    assert controller.snapshot["balance_reconnecting"]
+    if action == "disconnect":
+        controller.disconnect_balance()
+    else:
+        controller.set_simulation(True)
+    clock.now += BALANCE_RETRY_DELAY_S * 2
+    controller.tick()
+    assert controller.balance is None and balance.closed
+    assert not controller.snapshot["balance_reconnecting"]
+
+
+def test_pending_retry_does_not_open_port_taken_by_controller(app):
+    controller, clock = app
+    controller.connect_balance("COM6")
+    controller.balance.events.append({"type": "disconnected", "error": "Scale unplugged"})
+    controller.tick()
+    controller.driver = Balance("com6")
+    clock.now += BALANCE_RETRY_DELAY_S
+    controller.tick()
+    assert controller.balance is None
+    assert "need different ports" in controller.snapshot["balance_status"]
+
+
+def test_required_balance_loss_faults_before_reconnect_and_stays_latched(app):
+    controller, clock = app
+    balance = open_balance(controller)
+    balance.events.append({"type": "mass_line", "line": "+1.000 g"})
+    controller.tick()
+    controller.settings["require_balance"] = True
+    controller.snapshot["state"] = "manual"
+    balance.events.append({"type": "disconnected", "error": "Scale unplugged"})
+    controller.tick()
+    assert controller.local_fault == "Required balance reading is unavailable"
+    clock.now += BALANCE_RETRY_DELAY_S
+    controller.tick()
+    controller.balance.events.extend([{"type": "port_open"}, {"type": "mass_line", "line": "+2.000 g"}])
+    controller.tick()
+    assert controller.snapshot["balance_connected"]
+    assert controller.snapshot["state"] == "fault"
 
 
 def test_disconnect_and_close_stop_requests_immediately(app):

@@ -7,14 +7,15 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import sys
 import logging
 import os
 from pathlib import Path
 import time
 from typing import Any
 
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
-from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
@@ -24,7 +25,8 @@ from PySide6.QtWidgets import (
 )
 import pyqtgraph as pg
 
-from .models import MAX_STEPS, Recipe
+from .models import BACKWASH_VALVES, MAX_FLOW_TARGET_ML_MIN, MAX_STEPS, Recipe, Step, legacy_backwash
+from .recipes import read_recipes
 from .adc_display import adc_display_readings, adc_display_values, adc_monitor_selected
 from .bluetooth_pairing import BluetoothPairingWindow
 from .connection_diagnostics import connection_diagnostics
@@ -33,11 +35,14 @@ from .device_status import (
     MANUAL_VALVE_BITS, MANUAL_VALVE_IDS, checked_manual_pump_profile, checked_pressure_startup,
     device_statuses,
 )
-from .pump_voltage_test import PumpVoltageTestWindow
 from .zoom import NativeZoom
-from .relay_bench import RelayBenchDialog
 from .sensor_setup import SensorSetupDialog, observed_zero_baseline, sensor_display_estimate
-from .valve_test import ValveTestDialog
+
+
+if not getattr(sys, "frozen", False):
+    from .pump_voltage_test import PumpVoltageTestWindow
+    from .relay_bench import RelayBenchDialog
+    from .valve_test import ValveTestDialog
 
 
 LAB_BALANCE_PORT = "COM6"
@@ -300,7 +305,7 @@ class MainWindow(QMainWindow):
         self.balance_badge = _label("Balance: disconnected", "muted")
         self.controller_badge.hide()
         self.balance_badge.hide()
-        self.run_summary = _label("No run active. Load a demo template or edit a custom sequence.", "muted", True)
+        self.run_summary = _label("No run active. Select a saved program or open the Sequence editor.", "muted", True)
         self.run_summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(self.run_summary, 1)
         outer.addLayout(controls)
@@ -521,7 +526,7 @@ class MainWindow(QMainWindow):
         target_row.addWidget(self.apply_target_button)
         target_row.addStretch()
         manual_layout.addLayout(target_row)
-        self.desired_flow_note = _label("Target for comparison; pump output remains set in % until calibrated.", "muted", True)
+        self.desired_flow_note = _label("Chart reference for fixed-speed steps. A step's flow target takes precedence.", "muted", True)
         manual_layout.addWidget(self.desired_flow_note)
         low_layout.addWidget(manual, 3)
         log_group = QGroupBox("Activity")
@@ -555,10 +560,19 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(17, 15, 17, 15)
-        layout.addWidget(_label("Demo templates are examples, not verified versions of the original lab routines. Check the sequence against the actual system.", "muted", True))
+        programs = QHBoxLayout()
+        self.new_program_button = _button("New program", self._new_program)
+        self.save_program_button = _button("Save program", self._save_program, "primaryButton")
+        programs.addWidget(self.new_program_button)
+        programs.addWidget(self.save_program_button)
+        self.backwash_button = _button("Use V4 + V5 for backwash", self._update_backwash)
+        self.backwash_button.hide()
+        programs.addWidget(self.backwash_button)
+        programs.addStretch()
+        layout.addLayout(programs)
         form = QGridLayout()
         self.recipe_name = QLineEdit()
-        self.recipe_name.setAccessibleName("Recipe name")
+        self.recipe_name.setAccessibleName("Program name")
         self.recipe_description = QLineEdit()
         self.recipe_description.setAccessibleName("Recipe description")
         self.repeat_spin = QSpinBox()
@@ -576,7 +590,7 @@ class MainWindow(QMainWindow):
         self.recipe_desired_flow_spin.setRange(0, 1_000_000)
         self.recipe_desired_flow_spin.setDecimals(2)
         self.recipe_desired_flow_spin.setAccessibleName("Recipe desired flow millilitres per minute")
-        self.recipe_desired_flow_spin.setToolTip("Target for comparison. Apply sequence or Start run saves this target with the sequence; pump settings remain in %.")
+        self.recipe_desired_flow_spin.setToolTip("Chart reference for steps saved with a fixed pump percentage.")
         self.recipe_desired_flow_spin.valueChanged.connect(self._sync_desired_flow)
         self.recipe_approved = QCheckBox("Sequence reviewed for this rig")
         self.recipe_approved.setToolTip("Tick only after a trained operator has checked the valve choices, pump settings and timing. This does not approve the equipment setup.")
@@ -588,9 +602,9 @@ class MainWindow(QMainWindow):
         form.addWidget(self.repeat_spin, 2, 1)
         form.addWidget(_label("Record every"), 2, 2)
         form.addWidget(self.sample_spin, 2, 3)
-        form.addWidget(_label("Desired flow (mL/min)"), 3, 0)
+        form.addWidget(_label("Reference flow (mL/min)"), 3, 0)
         form.addWidget(self.recipe_desired_flow_spin, 3, 1)
-        form.addWidget(_label("Target for comparison; pump output remains set in % until calibrated.", "muted", True), 3, 2, 1, 2)
+        form.addWidget(_label("Chart reference for legacy fixed-speed steps.", "muted", True), 3, 2, 1, 2)
         form.addWidget(self.recipe_balance, 4, 1)
         form.addWidget(self.recipe_approved, 4, 3)
         self.recipe_approval_note = _label("Sequence review is separate from equipment setup. This box cannot unlock an unfinished controller.", "muted", True)
@@ -601,7 +615,7 @@ class MainWindow(QMainWindow):
 
         self.steps_table = QTableWidget(0, 10)
         self.steps_table.setAccessibleName("Editable experiment sequence steps")
-        self.steps_table.setHorizontalHeaderLabels(["Step name", "Duration s"] + [f"V{i}" for i in range(1, 8)] + ["Pump %"])
+        self.steps_table.setHorizontalHeaderLabels(["Step name", "Duration s"] + [f"V{i}" for i in range(1, 8)] + ["Flow target (mL/min)"])
         self.steps_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.steps_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.steps_table.setAlternatingRowColors(True)
@@ -611,10 +625,17 @@ class MainWindow(QMainWindow):
         for col in range(1, 10):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
             self.steps_table.setColumnWidth(col, 62 if 2 <= col <= 8 else 105)
+        self.steps_table.setColumnWidth(9, 160)
         layout.addWidget(self.steps_table, 1)
+        layout.addWidget(_label("With flow detected, the hold timer starts once flow stays within ±0.5 mL/min for three "
+                                "seconds or after four minutes of adjusting. Regulation continues during the hold. "
+                                "Set 0 to stop the pump.", "muted", True))
+        self.program_valve_paths = _label("", "muted", True)
+        self.program_valve_paths.hide()
+        layout.addWidget(self.program_valve_paths)
         row = QHBoxLayout()
-        self._editor_edit_buttons = []
-        for text, callback in [("Add step", self._add_step), ("Remove step", self._remove_step), ("Move up", lambda: self._move_step(-1)), ("Move down", lambda: self._move_step(1)), ("Set step flow", self._set_step_flow)]:
+        self._editor_edit_buttons = [self.backwash_button]
+        for text, callback in [("Add step", self._add_step), ("Remove step", self._remove_step), ("Move up", lambda: self._move_step(-1)), ("Move down", lambda: self._move_step(1))]:
             button = _button(text, callback)
             self._editor_edit_buttons.append(button)
             row.addWidget(button)
@@ -623,13 +644,15 @@ class MainWindow(QMainWindow):
         row.addWidget(self.editor_duration)
         layout.addLayout(row)
         bottom = QHBoxLayout()
-        self.apply_recipe_button = _button("Apply sequence", self._apply_recipe, "primaryButton")
+        self.apply_recipe_button = _button("Apply sequence", self._apply_recipe)
         bottom.addWidget(self.apply_recipe_button)
         self.save_as_button = _button("Save as", self._save_as_recipe)
         self.import_button = _button("Import JSON", self._import_recipe)
         bottom.addWidget(self.save_as_button)
         bottom.addWidget(self.import_button)
         bottom.addWidget(_button("Export JSON", self._export_recipe))
+        bottom.addWidget(_button("Open presets folder", self._open_presets_folder))
+        bottom.addWidget(_button("Refresh presets", self._load_presets))
         bottom.addStretch()
         layout.addLayout(bottom)
         self._add_tab(page, "Sequence editor")
@@ -638,7 +661,7 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 15, 18, 15)
-        layout.addWidget(_label("The app finds the paired MembraneControl-Rig Bluetooth port and connects to the scale on COM6 at startup. The rig controller reads all three ADS1115 sensors. Windows assigns its Bluetooth COM number.", "muted", True))
+        layout.addWidget(_label("The app finds the paired MembraneControl-Rig Bluetooth port. Select the scale port (usually COM6) and choose Connect when needed. The rig controller reads all three ADS1115 sensors. Windows assigns its Bluetooth COM number.", "muted", True))
         devices = QHBoxLayout()
         controller_box = QGroupBox("ESP32 controller")
         cform = QFormLayout(controller_box)
@@ -663,23 +686,24 @@ class MainWindow(QMainWindow):
         self.bluetooth_pair_button = _button("Pair MembraneControl-Rig over USB", self._open_bluetooth_pairing)
         self.bluetooth_pair_button.setToolTip("Use the new rig's wired USB port to compare and confirm its Bluetooth code locally.")
         cform.addRow(self.bluetooth_pair_button)
-        self.sensor_test_button = _button("Read sensor inputs", self._read_sensor_inputs)
         self.connections_sensor_setup_button = _button("Sensor setup", self._open_sensor_setup)
         cform.addRow(self.connections_sensor_setup_button)
-        self.sensor_test_button.setToolTip("Read the protected ESP32 input voltages with valves and pump stopped.")
-        cform.addRow(self.sensor_test_button)
-        self.sensor_test_detail = _label("", "muted", True)
-        cform.addRow(self.sensor_test_detail)
-        self.relay_bench_button = _button("1. Bare relay board test", self._open_relay_bench)
-        self.relay_bench_button.setToolTip("Separate tool for real relays on a bare board with every contact load disconnected.")
-        cform.addRow(self.relay_bench_button)
-        self.valve_test_button = _button("2. Legacy valve pulse test", self._open_valve_test)
-        self.valve_test_button.setToolTip("Older separate pulse-test firmware. For this six-valve rig, use the normal Dashboard toggles instead.")
-        cform.addRow(self.valve_test_button)
-        self.pump_test_button = _button("Open-bucket pump test", self._open_pump_test)
-        self.pump_test_button.setToolTip("Use the dedicated open-bucket firmware over the ESP32’s wired USB connection.")
-        cform.addRow(self.pump_test_button)
-        cform.addRow(_label("Installed: V1–V5 and V7; bits 0,1,2,3,5,6. No V6. Normal Dashboard toggles work without sensors; the separate tests below are optional.", "muted", True))
+        if not self.controller.live_only:
+            self.sensor_test_button = _button("Read sensor inputs", self._read_sensor_inputs)
+            self.sensor_test_button.setToolTip("Read the protected ESP32 input voltages with valves and pump stopped.")
+            cform.addRow(self.sensor_test_button)
+            self.sensor_test_detail = _label("", "muted", True)
+            cform.addRow(self.sensor_test_detail)
+            self.relay_bench_button = _button("1. Bare relay board test", self._open_relay_bench)
+            self.relay_bench_button.setToolTip("Separate tool for real relays on a bare board with every contact load disconnected.")
+            cform.addRow(self.relay_bench_button)
+            self.valve_test_button = _button("2. Legacy valve pulse test", self._open_valve_test)
+            self.valve_test_button.setToolTip("Older separate pulse-test firmware. For this six-valve rig, use the normal Dashboard toggles instead.")
+            cform.addRow(self.valve_test_button)
+            self.pump_test_button = _button("Open-bucket pump test", self._open_pump_test)
+            self.pump_test_button.setToolTip("Use the dedicated open-bucket firmware over the ESP32’s wired USB connection.")
+            cform.addRow(self.pump_test_button)
+        cform.addRow(_label("Installed valves are V1 to V5 and V7. Use the Dashboard for manual controls.", "muted", True))
         devices.addWidget(controller_box)
         balance_box = QGroupBox("Balance")
         bform = QFormLayout(balance_box)
@@ -708,9 +732,10 @@ class MainWindow(QMainWindow):
         bform.addRow(brow)
         balance_tools = QHBoxLayout()
         self.balance_request = _button('Request reading', self._request_balance_reading)
-        self.balance_diagnostics = _button('Test scale / raw data', self._open_balance_diagnostics)
         balance_tools.addWidget(self.balance_request)
-        balance_tools.addWidget(self.balance_diagnostics)
+        if not self.controller.live_only:
+            self.balance_diagnostics = _button('Test scale / raw data', self._open_balance_diagnostics)
+            balance_tools.addWidget(self.balance_diagnostics)
         bform.addRow(balance_tools)
         self.balance_detail = _label("No balance connected", "muted", True)
         bform.addRow(self.balance_detail)
@@ -825,13 +850,6 @@ class MainWindow(QMainWindow):
         actions.addStretch()
         steps.addLayout(actions)
         layout.addWidget(practice)
-        modes = QGroupBox("What the three modes mean")
-        mode_layout = QVBoxLayout(modes)
-        for text in ("Computer simulation: start the app with --demo for generated readings without the rig.",
-                     "Connected board test, also called dry run: a connected ESP32 generates test readings. Its test program keeps the valves and pump off. A connected scale may still provide real weights.",
-                     "Real equipment: the controller must report that equipment setup is approved. A trained operator must also review the sequence and check the pressure and required scale readings. The sequence review box alone cannot enable real equipment."):
-            mode_layout.addWidget(_label(text, "", True))
-        layout.addWidget(modes)
         equipment = QGroupBox("When you are ready to connect the rig")
         equipment_layout = QVBoxLayout(equipment)
         equipment_layout.addWidget(_label("Pair MembraneControl-Rig in Windows, then open Connections and settings. The app finds its outgoing Bluetooth port automatically and uses COM6 for the scale. The Dashboard shows which ADS1115 input each sensor uses. ADS1115 uses SDA GPIO22 and SCL GPIO21. The scale baud rate must match the setting on the scale.", "", True))
@@ -842,7 +860,7 @@ class MainWindow(QMainWindow):
         buttons.addStretch()
         equipment_layout.addLayout(buttons)
         layout.addWidget(equipment)
-        layout.addWidget(_label("To change an experiment, open Sequence editor. Each row sets how long a step lasts, which valves receive ON commands and the pump setting. Record every controls the saved reading interval, not the speed of the live graphs. Save as keeps a custom preset; Import JSON opens a saved sequence file.", "muted", True))
+        layout.addWidget(_label("To create a program, open Sequence editor and click New program. Give it a name, then set the duration, valves and target flow for each step. Save program adds it to the Dashboard preset list on this computer. Choose the program there when you are ready to run it.", "muted", True))
         layout.addStretch()
         page.setWidget(content)
         self.tabs.addTab(page, "Help")
@@ -914,16 +932,32 @@ class MainWindow(QMainWindow):
         try:
             self._presets = self.controller.list_presets()
             with QSignalBlocker(self.preset_combo):
-                previous = self.preset_combo.currentData()
                 self.preset_combo.clear()
                 for name in self._presets:
-                    label = name[:-5] + "  |  demo template" if name.lower().endswith(" demo") else name + "  |  custom"
+                    source = self.controller.preset_sources.get(name)
+                    label = name + ("  |  custom" if source else "  |  built-in")
+                    if self._presets[name].simulation_only:
+                        label = (name + "  |  custom demo" if source
+                                 else name.removesuffix(" demo") + "  |  demo template")
                     self.preset_combo.addItem(label, name)
-                old_index = self.preset_combo.findData(previous)
-                if old_index >= 0:
-                    self.preset_combo.setCurrentIndex(old_index)
+                    if source:
+                        self.preset_combo.setItemData(self.preset_combo.count() - 1, str(source), Qt.ItemDataRole.ToolTipRole)
+                if self._editor_recipe is not None:
+                    self._show_recipe_in_dropdown(self._editor_recipe)
+            errors = self.controller.preset_errors
+            if errors:
+                self.statusBar().showMessage(f"Skipped {len(errors)} preset(s). {errors[0]}", 15000)
         except Exception as exc:
             self.statusBar().showMessage(f"Presets unavailable: {exc}")
+
+    def _open_presets_folder(self):
+        def open_folder():
+            directory = self.controller.presets_dir
+            directory.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory.resolve()))):
+                raise OSError(f"Could not open {directory}")
+
+        self._action(open_folder)
 
     def _select_preset(self, index: int):
         if self._updating or index < 0:
@@ -948,7 +982,7 @@ class MainWindow(QMainWindow):
         self._sync_desired_flow(recipe.desired_flow_ml_min)
         self.recipe_balance.setChecked(recipe.require_balance)
         self.recipe_approved.setChecked(recipe.hardware_approved)
-        self._populate_steps([{"name": s.name, "duration_s": s.duration_s, "valves": list(s.valves), "pump_percent": s.pump_percent} for s in recipe.steps])
+        self._populate_steps([step.to_dict() for step in recipe.steps])
         self._show_recipe_in_dropdown(recipe)
 
     def _show_recipe_in_dropdown(self, recipe: Recipe):
@@ -956,7 +990,8 @@ class MainWindow(QMainWindow):
             for index in range(self.preset_combo.count() - 1, -1, -1):
                 if str(self.preset_combo.itemData(index)).startswith("__current__:"):
                     self.preset_combo.removeItem(index)
-            index = self.preset_combo.findData(recipe.name)
+            key = next((name for name, item in self._presets.items() if item == recipe), None)
+            index = self.preset_combo.findData(key) if key is not None else -1
             if index < 0:
                 self.preset_combo.addItem(recipe.name + "  |  current sequence", "__current__:" + recipe.name)
                 index = self.preset_combo.count() - 1
@@ -965,7 +1000,8 @@ class MainWindow(QMainWindow):
     def _populate_steps(self, steps: list[dict]):
         self.steps_table.setRowCount(0)
         # Seven wire-format slots remain readable for old files; this rig has six.
-        self.steps_table.setColumnHidden(7, True)  # V6 is absent.
+        # Let the operator clear a saved V6 selection on an older rig file.
+        self.steps_table.setColumnHidden(7, not any(step["valves"][5] for step in steps))
         self.steps_table.setColumnHidden(8, False)  # V7 is installed.
         for row, step in enumerate(steps):
             self.steps_table.insertRow(row)
@@ -984,18 +1020,50 @@ class MainWindow(QMainWindow):
                 cell_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 check = QCheckBox()
                 check.setChecked(bool(step["valves"][valve]))
+                if valve == 5:
+                    check.setEnabled(check.isChecked())
+                    check.toggled.connect(check.setEnabled)
+                check.toggled.connect(lambda _: self.recipe_approved.setChecked(False))
                 check.setAccessibleName(f"Step {row + 1} valve {valve + 1} commanded on")
                 cell_layout.addWidget(check)
                 self.steps_table.setCellWidget(row, valve + 2, holder)
-            pump = QDoubleSpinBox()
-            pump.setRange(0, 100)
-            pump.setDecimals(1)
-            pump.setValue(float(step["pump_percent"]))
-            pump.setAccessibleName(f"Step {row + 1} pump percent")
-            self.steps_table.setCellWidget(row, 9, pump)
+            flow = QDoubleSpinBox()
+            flow.setDecimals(2)
+            flow.setSingleStep(0.5)
+            flow.setAccessibleName(f"Step {row + 1} flow target millilitres per minute")
+            target = step.get("flow_target_ml_min")
+            pump = step.get("pump_percent", 0)
+            if target is None and pump == 0:
+                flow.setProperty("legacyStop", True)
+            if target is None and pump > 0:
+                flow.setProperty("legacyPumpPercent", pump)
+                flow.setRange(-0.01, MAX_FLOW_TARGET_ML_MIN)
+                flow.setSpecialValueText("Set target")
+                flow.setToolTip(f"Saved pump setting: {pump:g}%. Enter a flow target in mL/min for this older step.")
+                flow.setValue(flow.minimum())
+            else:
+                flow.setRange(0, MAX_FLOW_TARGET_ML_MIN)
+                flow.setValue(target or 0)
+            flow.valueChanged.connect(lambda _: self.recipe_approved.setChecked(False))
+            self.steps_table.setCellWidget(row, 9, flow)
+        self.backwash_button.setVisible(any(
+            legacy_backwash(self.recipe_name.text(), step["name"], step["valves"]) for step in steps))
         self._update_editor_duration()
         if self._zoom is not None:
             self._zoom.register_tree(self.steps_table)
+
+    def _update_backwash(self):
+        for row in range(self.steps_table.rowCount()):
+            boxes = [self.steps_table.cellWidget(row, col).findChild(QCheckBox) for col in range(2, 9)]
+            name = self.steps_table.item(row, 0).text()
+            if legacy_backwash(self.recipe_name.text(), name, [box.isChecked() for box in boxes]):
+                for box, enabled in zip(boxes, BACKWASH_VALVES):
+                    box.setChecked(enabled)
+        self.steps_table.setColumnHidden(7, not any(self.steps_table.cellWidget(row, 7).findChild(
+            QCheckBox).isChecked() for row in range(self.steps_table.rowCount())))
+        self.backwash_button.hide()
+        self._update_editor_duration()
+        self.statusBar().showMessage("Review V4 + V5 in the editor. Use Save as to keep the original file.", 10000)
 
     def _step_data(self) -> list[dict]:
         rows = []
@@ -1003,31 +1071,26 @@ class MainWindow(QMainWindow):
             if self.steps_table.cellWidget(row, 7).findChild(QCheckBox).isChecked():
                 raise ValueError('This sequence commands V6, which is not installed. The rig uses V1–V5 and V7.')
             name_item = self.steps_table.item(row, 0)
+            flow = self.steps_table.cellWidget(row, 9)
+            output = ({"pump_percent": flow.property("legacyPumpPercent")} if flow.value() < 0
+                      else {"flow_target_ml_min": flow.value()})
+            if flow.value() == 0 and flow.property("legacyStop"):
+                output = {"pump_percent": 0}
             rows.append({
                 "name": name_item.text().strip() if name_item else "",
                 "duration_s": self.steps_table.cellWidget(row, 1).value(),
                 "valves": [self.steps_table.cellWidget(row, col).findChild(QCheckBox).isChecked() for col in range(2, 9)],
-                "pump_percent": self.steps_table.cellWidget(row, 9).value(),
+                **output,
             })
         return rows
 
-    def _set_step_flow(self):
-        row = self.steps_table.currentRow()
-        if row < 0:
-            self.statusBar().showMessage("Select a sequence step first.", 6000)
-            return
-        pump = self.steps_table.cellWidget(row, 9)
-        estimate = pump.value() * MEASURED_FLOW_ML_MIN / MEASURED_PUMP_PERCENT
-        flow, accepted = QInputDialog.getDouble(
-            self, "Set step flow", "Estimated mL/min (49 mL/min measured at 11%)",
-            estimate if estimate <= MEASURED_FLOW_ML_MIN else 0, 0, MEASURED_FLOW_ML_MIN, 1)
-        if accepted:
-            previous = pump.value()
-            pump.setValue(flow * MEASURED_PUMP_PERCENT / MEASURED_FLOW_ML_MIN)
-            if pump.value() != previous:
-                self.recipe_approved.setChecked(False)
-
     def _collect_recipe(self) -> Recipe:
+        steps = self._step_data()
+        for step in steps:
+            if legacy_backwash(self.recipe_name.text(), step["name"], step["valves"]):
+                raise ValueError("Review the older backwash route. Use V4 + V5 for backwash.")
+            if step.get("pump_percent", 0) > 0:
+                raise ValueError(f"Enter a flow target for {step['name']}.")
         recipe = Recipe.from_dict({
             "schema_version": 1,
             "name": self.recipe_name.text().strip(),
@@ -1037,7 +1100,8 @@ class MainWindow(QMainWindow):
             "sample_interval_s": self.sample_spin.value(),
             "require_balance": self.recipe_balance.isChecked(),
             "desired_flow_ml_min": self.desired_flow_spin.value(),
-            "steps": self._step_data(),
+            "steps": steps,
+            "simulation_only": bool(getattr(self._editor_recipe, "simulation_only", False)),
         })
         errors = recipe.validate()
         if isinstance(errors, (list, tuple)) and errors:
@@ -1068,7 +1132,7 @@ class MainWindow(QMainWindow):
         if len(steps) >= MAX_STEPS:
             self.statusBar().showMessage(f"A sequence can contain up to {MAX_STEPS} steps.", 6000)
             return
-        steps.append({"name": f"Step {len(steps) + 1}", "duration_s": 60, "valves": [False] * 7, "pump_percent": 0})
+        steps.append({"name": f"Step {len(steps) + 1}", "duration_s": 60, "valves": [False] * 7, "flow_target_ml_min": 0})
         self._populate_steps(steps)
         self.steps_table.selectRow(len(steps) - 1)
 
@@ -1090,12 +1154,47 @@ class MainWindow(QMainWindow):
 
     def _update_editor_duration(self, *_):
         try:
-            total = sum(s["duration_s"] for s in self._step_data()) * self.repeat_spin.value()
-            self.editor_duration.setText(f"Total duration: {total:,.1f} s")
+            steps = self._step_data()
+            total = sum(step["duration_s"] for step in steps) * self.repeat_spin.value()
+            title = "Timed duration" if any(step.get("flow_target_ml_min", 0) > 0 for step in steps) else "Total duration"
+            self.editor_duration.setText(f"{title}: {total:,.1f} s")
         except (AttributeError, RuntimeError):
             pass
         except ValueError as error:
             self.editor_duration.setText(str(error))
+
+    def _new_program(self):
+        name, accepted = QInputDialog.getText(self, "New program", "Program name")
+        if not accepted:
+            return
+
+        def create():
+            recipe = Recipe(name=name, description="", steps=[Step("Step 1", 10, flow_target_ml_min=0)])
+            recipe.validate()
+            if any(existing.casefold() == recipe.name.casefold() for existing in self.controller.list_presets()):
+                raise ValueError("A program already uses that name. Choose a different name.")
+            self._populate_recipe(recipe)
+            self.steps_table.selectRow(0)
+
+        self._action(create, "Set up the steps and click Save program when ready.")
+
+    def _save_program(self):
+        def save():
+            recipe = self._collect_recipe()
+            name_key = recipe.name.casefold()
+            if any(template.simulation_only and template.name.casefold() == name_key
+                   for template in self.controller.presets.values()):
+                raise ValueError("Choose a different name to keep the built-in demo template available.")
+            current_name = getattr(self._editor_recipe, "name", None)
+            if recipe.name != current_name and any(
+                    name.casefold() == name_key for name in self.controller.list_presets()):
+                raise ValueError("A program already uses that name. Choose a different name.")
+            self.controller.save_program(recipe)
+            self.controller.load_recipe(recipe)
+            self._load_presets()
+            self._populate_recipe(recipe)
+
+        self._action(save, "Program saved. It is selected in the Dashboard preset list.")
 
     def _save_as_recipe(self):
         name, accepted = QInputDialog.getText(self, "Save custom recipe", "Recipe name", text=self.recipe_name.text())
@@ -1111,7 +1210,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Check the sequence", str(exc))
             return
         safe_name = "".join(c for c in recipe.name if c.isalnum() or c in " -_").strip() or "recipe"
-        path, _ = QFileDialog.getSaveFileName(self, "Export recipe", f"{safe_name}.json", "Recipe JSON (*.json)")
+        default_path = self.controller.presets_dir / f"{safe_name}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Export recipe", str(default_path), "Recipe JSON (*.json)")
         if path:
             if not path.lower().endswith(".json"):
                 path += ".json"
@@ -1124,14 +1224,26 @@ class MainWindow(QMainWindow):
         return False
 
     def _import_recipe(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import recipe", "", "Recipe JSON (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Import recipe", str(self.controller.presets_dir), "Recipe JSON (*.json)")
         if not path:
             return
         def load():
-            recipe = self.controller.load_recipe_file(path)
+            programs = read_recipes(path)
+            if self.controller.live_only:
+                programs = [p for p in programs if not p.simulation_only]
+                if not programs:
+                    raise ValueError("This file contains no programs for physical equipment.")
+            recipe = programs[0]
+            if len(programs) > 1:
+                choices = [f"{i}. {item.name}" for i, item in enumerate(programs, 1)]
+                choice, confirmed = QInputDialog.getItem(self, "Import JSON", "Sequence", choices, 0, False)
+                if not confirmed:
+                    return
+                recipe = programs[choices.index(choice)]
             self.controller.load_recipe(recipe)
             self._populate_recipe(recipe)
-        self._action(load, "Recipe imported and applied")
+            self.statusBar().showMessage("Recipe imported and applied", 6000)
+        self._action(load)
 
     def _start_run(self):
         def start():
@@ -1342,6 +1454,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Connection diagnostics copied. Paste them into a text file or troubleshooting message.", 6000)
 
     def _read_sensor_inputs(self):
+        if self.controller.live_only:
+            return
         self._action(self.controller.read_sensor_inputs, "Requested a sensor voltage check")
 
     def _open_sensor_setup(self):
@@ -1389,6 +1503,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Select a balance serial port first", 6000)
 
     def _open_balance_diagnostics(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started or self._balance_diagnostics_dialog is not None:
             return
         if self.controller._active():
@@ -1437,6 +1553,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_relay_bench(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started:
             return
         if self._relay_bench_dialog is not None:
@@ -1491,6 +1609,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_valve_test(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started:
             return
         if self._relay_bench_dialog is not None or self._valve_test_dialog is not None:
@@ -1541,6 +1661,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_pump_test(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started or self.controller.simulation or self.controller._active():
             return
         if any(dialog is not None for dialog in (self._relay_bench_dialog, self._valve_test_dialog,
@@ -1689,12 +1811,16 @@ class MainWindow(QMainWindow):
             return "Cannot start: no pressure reading. Have the pressure sensor and its wiring checked.", 2, "Open connections"
         if needs_balance and not balanced:
             return "Cannot start: this run needs scale readings. Connect the scale and check its settings.", 2, "Open connections"
-        if not simulation and not self.recipe_approved.isChecked():
-            return "Cannot start: a trained operator must review this sequence for the rig.", 1, "Review sequence"
         try:
-            self._collect_recipe()
+            recipe = self._collect_recipe()
         except (ValueError, TypeError) as error:
             return "Check the sequence before starting: " + str(error), 1, "Review sequence"
+        if not simulation and recipe.simulation_only:
+            return "Choose a rig preset. This sequence runs in Demo mode.", 1, "Open sequence editor"
+        if not simulation and self.controller.requires_sequence_review(recipe) and not recipe.hardware_approved:
+            return "This controller requires sequence approval.", 1, "Review sequence"
+        if error := self.controller.flow_control_start_error(recipe):
+            return error, 2, "Open connections"
         return "Ready to start. Start run uses the settings shown in Sequence editor.", None, ""
 
     def _clear_traces(self):
@@ -1834,10 +1960,18 @@ class MainWindow(QMainWindow):
             needs_balance = self.recipe_balance.isChecked() or bool(self.controller.settings.get("require_balance", False))
             last_telemetry = getattr(self.controller, "last_telemetry", None)
             fresh = last_telemetry is not None and self.controller.clock() - last_telemetry <= 2 if hasattr(self.controller, "clock") else connected
-            ready = connected and fresh and (simulation or (verified and self.recipe_approved.isChecked() and snap.get("pressure_psi") is not None)) and (balanced or not needs_balance)
+            show_review = not simulation and self.controller.requires_sequence_review()
+            self.recipe_approved.setVisible(show_review)
+            self.recipe_approval_note.setVisible(show_review)
+            ready = connected and fresh and (simulation or (verified and snap.get("pressure_psi") is not None)) and (balanced or not needs_balance)
             next_text, next_index, next_button = self._readiness(snap, operating=operating, fault=fault,
                 connected=connected, fresh=fresh, simulation=simulation, desktop_simulation=desktop_simulation,
                 verified=verified, balanced=balanced, needs_balance=needs_balance)
+            paths = self.controller.verified_pump_paths() if connected and not simulation else []
+            if paths:
+                combinations = " or ".join(" + ".join(f"V{valve}" for valve in path) for path in paths)
+                self.program_valve_paths.setText(f"For steps above 0 mL/min, use one of these valve combinations: {combinations}.")
+            self.program_valve_paths.setVisible(bool(paths))
             self.readiness_label.setText(next_text)
             self._next_step_index = next_index if next_index is not None else 4
             self.next_step_button.setText(next_button)
@@ -1869,7 +2003,8 @@ class MainWindow(QMainWindow):
             self.stop_button.setText('Stop valves' if state.lower() == 'manual_valves' else 'Stop run')
             self.clear_fault_button.setVisible(bool(fault))
             self.clear_fault_button.setEnabled(bool(fault) and connected and not snap.get("stop_pending") and not snap.get("start_pending") and not snap.get("manual_pending"))
-            for widget in (self.preset_combo, self.apply_recipe_button, self.steps_table, self.recipe_approved,
+            for widget in (self.preset_combo, self.apply_recipe_button, self.new_program_button,
+                           self.save_program_button, self.steps_table, self.recipe_approved,
                            self.settings_apply, self.recipe_name, self.recipe_description, self.repeat_spin,
                            self.sample_spin, self.recipe_balance, self.import_button, self.save_as_button,
                            self.desired_flow_spin, self.recipe_desired_flow_spin, self.apply_target_button,
@@ -1951,21 +2086,22 @@ class MainWindow(QMainWindow):
             self.controller_detail.setText(str(snap.get("controller_status") or "No responding controller"))
             self.balance_detail.setText(str(snap.get("balance_status") or "No valid balance data"))
             sensor_test_available = connected and not simulation and snap.get("sensor_test_available") is True
-            self.sensor_test_button.setVisible(sensor_test_available)
-            self.sensor_test_button.setEnabled(
-                sensor_test_available and fresh and not operating and not fault and state == "idle"
-                and not self.controller.sensor_test_pending)
-            self.sensor_test_detail.setVisible(sensor_test_available)
-            pin_mv = snap.get("sensor_test_voltages", {})
-            sensor_note = snap.get("sensor_test_status") or "Reads the voltages after the dividers."
-            if self.controller.sensor_test_pending:
-                sensor_note = "Reading sensor inputs…"
-            if pin_mv:
-                sensor_note = (
-                    f"Last check in mV · Pressure IO34 {pin_mv['pressure']} · "
-                    f"Flow SVP {pin_mv['flow']} · Pump feedback SVN {pin_mv['pump_feedback']}"
-                )
-            self.sensor_test_detail.setText(sensor_note)
+            if not self.controller.live_only:
+                self.sensor_test_button.setVisible(sensor_test_available)
+                self.sensor_test_button.setEnabled(
+                    sensor_test_available and fresh and not operating and not fault and state == "idle"
+                    and not self.controller.sensor_test_pending)
+                self.sensor_test_detail.setVisible(sensor_test_available)
+                pin_mv = snap.get("sensor_test_voltages", {})
+                sensor_note = snap.get("sensor_test_status") or "Reads the voltages after the dividers."
+                if self.controller.sensor_test_pending:
+                    sensor_note = "Reading sensor inputs…"
+                if pin_mv:
+                    sensor_note = (
+                        f"Last check in mV · Pressure IO34 {pin_mv['pressure']} · "
+                        f"Flow SVP {pin_mv['flow']} · Pump feedback SVN {pin_mv['pump_feedback']}"
+                    )
+                self.sensor_test_detail.setText(sensor_note)
             live_mv = snap.get("live_sensor_voltages", {}) if sensor_test_available and fresh else {}
             sensor_setup = self._sensor_setup_dialog
             if sensor_setup is not None:
@@ -1976,7 +2112,8 @@ class MainWindow(QMainWindow):
             sensor_zero = sensor_setup.zero_baselines() if sensor_setup is not None else snap.get("live_sensor_zero", {})
             adc_fresh = connected and fresh and not simulation
             sensor_inputs = snap.get("sensor_inputs", {})
-            adc_selected = not desktop_simulation and adc_monitor_selected(snap)
+            adc_selected = (not desktop_simulation and snap.get("step_flow_target_ml_min") is None
+                            and adc_monitor_selected(snap))
             external_readings = adc_display_readings(snap) if adc_selected else {}
             display_values = adc_display_values(snap, self.controller.settings["membrane_area_m2"]) if adc_selected else {}
             monitor = snap.get("adc_monitor", {})
@@ -2083,7 +2220,8 @@ class MainWindow(QMainWindow):
             elif simulation:
                 hardware_text = "Connected board test: the ESP32 will not move the real valves or pump."
             elif verified:
-                hardware_text = "Equipment setup: approved by the controller. A trained operator must also review the sequence."
+                hardware_text = ("Equipment setup approved by the controller. Sequence steps use flow targets."
+                                 if not show_review else "Equipment setup approved. This controller requires sequence approval.")
             elif snap.get('valve_control_ready'):
                 if all(sensor_inputs.get(key, {}).get("source") == "disabled" for key in ("pressure", "flow")):
                     hardware_text = ("Manual valves are ready. Open Sensor setup to check live input voltages. "
@@ -2095,18 +2233,20 @@ class MainWindow(QMainWindow):
             self.hardware_status.setText(hardware_text)
             self.controller_connect.setEnabled(not operating and not desktop_simulation)
             self.bluetooth_pair_button.setEnabled(not operating and not desktop_simulation)
-            self.relay_bench_button.setEnabled(not operating and not desktop_simulation)
-            self.valve_test_button.setEnabled(not operating and not desktop_simulation)
-            self.pump_test_button.setEnabled(not operating and not desktop_simulation)
+            if not self.controller.live_only:
+                self.relay_bench_button.setEnabled(not operating and not desktop_simulation)
+                self.valve_test_button.setEnabled(not operating and not desktop_simulation)
+                self.pump_test_button.setEnabled(not operating and not desktop_simulation)
             self.sensorless_valve_button.setEnabled(not operating and not desktop_simulation)
-            balance_in_use = self.controller.balance is not None
+            balance_in_use = self.controller.balance is not None or snap.get("balance_reconnecting", False)
             self.balance_connect.setEnabled(not operating and not balance_in_use and not desktop_simulation)
             controller_port_opening = self.controller.driver is not None
             self.controller_disconnect.setEnabled(
                 not operating and (connected or controller_port_opening) and not desktop_simulation)
             self.balance_disconnect.setEnabled(not operating and balance_in_use and not desktop_simulation)
             self.balance_request.setEnabled(not desktop_simulation and self.controller.balance_port_open)
-            self.balance_diagnostics.setEnabled(not operating and not desktop_simulation)
+            if not self.controller.live_only:
+                self.balance_diagnostics.setEnabled(not operating and not desktop_simulation)
             current_run_id = snap.get("run_id")
             if self._last_run_id is not None and current_run_id is None:
                 self._refresh_history()
@@ -2118,7 +2258,14 @@ class MainWindow(QMainWindow):
                                                   else "Export the most recent recorded run to a CSV file for Excel")
             recipe_name = snap.get("recipe_name") or self.recipe_name.text() or "No sequence"
             if active:
-                self.run_summary.setText(f"{recipe_name}  |  Cycle {snap.get('cycle', 1)}  |  {snap.get('step_name') or 'Step ' + str(int(snap.get('step_index', 0)) + 1)}  |  {_number(snap.get('remaining_s'), 1)} s remaining  |  {_number(snap.get('elapsed_s'), 1)} s elapsed")
+                summary = f"{recipe_name}  |  Cycle {snap.get('cycle', 1)}  |  {snap.get('step_name') or 'Step ' + str(int(snap.get('step_index', 0)) + 1)}  |  {_number(snap.get('remaining_s'), 1)} s remaining  |  {_number(snap.get('elapsed_s'), 1)} s elapsed"
+                target, measured = snap.get("step_flow_target_ml_min"), snap.get("flow_ml_min")
+                if target is not None:
+                    status = "Settling before hold" if snap.get("flow_settling") else (
+                        "Waiting for flow" if measured is None else
+                        "Within tolerance" if abs(measured - target) <= 0.5 else "Adjusting flow")
+                    summary += f"  |  Target {_number(target, 2)} mL/min · {status}"
+                self.run_summary.setText(summary)
             else:
                 self.run_summary.setText(f"{recipe_name}  |  {state.replace('_', ' ').capitalize()}  |  Commanded pump {_number(snap.get('pump_percent', 0), 1)} %")
             logs = "\n".join(str(line) for line in snap.get("log", [])[-100:])

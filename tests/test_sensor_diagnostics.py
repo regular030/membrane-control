@@ -5,10 +5,12 @@ import pytest
 
 from membrane_control.controller import AppController
 from membrane_control.device_status import (
+    LAB_PUMP_VALVES,
     checked_controller_diagnostics,
     checked_sensor_status,
     device_statuses,
 )
+from membrane_control.models import Recipe, Step
 
 
 class Clock:
@@ -79,6 +81,74 @@ def diagnostics():
             "pump_feedback": {"source": "ads1115", "channel": -1, "calibration_verified": False},
         },
     }
+
+
+V1_V2_PATH = [True, True, False, False, False, False, False]
+V4_V5_PATH = [False, False, False, True, True, False, False]
+UNDECLARED_PATH = [True, False, False, True, False, False, False]
+
+
+def commissioned_flow_profile(**overrides):
+    return {"profile_id": "lab_rig_ads1115", "hardware_verified": True,
+            "flow_control": True, "commissioned_flow_sequences": True,
+            "manual_pump_profile": {"max_percent": 100, "valves": list(LAB_PUMP_VALVES)},
+            **overrides}
+
+
+def test_sequence_tracks_advertised_paths_without_changing_manual_pump(app):
+    controller, clock = app
+    packet = hello(controller, clock, **commissioned_flow_profile(sequence_pump_paths=[V1_V2_PATH[:], V4_V5_PATH[:]]))
+    packet["sequence_pump_paths"][0][0] = False
+    telemetry(controller, clock, hardware_verified=True, pressure_psi=1.0, flow_ml_min=10.0)
+    assert controller.device["sequence_pump_paths"] == [V1_V2_PATH, V4_V5_PATH]
+    with pytest.raises(ValueError, match="requires V1 and V3"):
+        controller.set_manual(V4_V5_PATH, 10)
+
+    recipe = Recipe(steps=[Step("Open", valves=UNDECLARED_PATH, flow_target_ml_min=0),
+                           Step("Filtration", valves=LAB_PUMP_VALVES, flow_target_ml_min=10),
+                           Step("Alternate", valves=V1_V2_PATH, flow_target_ml_min=10),
+                           Step("Backwash", valves=V4_V5_PATH, flow_target_ml_min=10)])
+    controller.load_recipe(recipe)
+    controller.start_run()
+    assert controller.driver.sent[-1]["cmd"] == "load_recipe"
+    assert controller.driver.sent[-1]["recipe"] == recipe.to_wire_dict()
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"sequence_pump_paths": [V1_V2_PATH]},
+    {"sequence_pump_paths": [V4_V5_PATH], "profile_id": "other",
+     "manual_pump_profile": {"max_percent": 50, "valves": list(LAB_PUMP_VALVES)}},
+    {"sequence_pump_paths": [V4_V5_PATH], "hardware_verified": False},
+    {"sequence_pump_paths": [V4_V5_PATH], "commissioned_flow_sequences": False},
+    {"sequence_pump_paths": [V4_V5_PATH], "flow_control": 1},
+    {"sequence_pump_paths": [V4_V5_PATH], "manual_pump_profile": None},
+    {"sequence_pump_paths": [V4_V5_PATH, [True] * 7]},
+    {"sequence_pump_paths": [V4_V5_PATH, [False] * 7]},
+    {"sequence_pump_paths": [V4_V5_PATH, [True, True, False, False, 0, False, False]]},
+    {"sequence_pump_paths": [V4_V5_PATH, V4_V5_PATH]},
+    {"sequence_pump_paths": [V4_V5_PATH, list(LAB_PUMP_VALVES)]},
+    {"sequence_pump_paths": [V4_V5_PATH, V1_V2_PATH, UNDECLARED_PATH]},
+])
+def test_sequence_rejects_missing_or_untrusted_alternate_path(app, fields):
+    controller, clock = app
+    hello(controller, clock, **commissioned_flow_profile(**fields))
+    telemetry(controller, clock, hardware_verified=fields.get("hardware_verified", True),
+              pressure_psi=1.0, flow_ml_min=10.0)
+    recipe = Recipe(hardware_approved=True, steps=[Step("Backwash", valves=V4_V5_PATH, flow_target_ml_min=10)])
+    controller.load_recipe(recipe)
+    with pytest.raises(ValueError, match="verified pump valve path|verified firmware|firmware with live flow control"):
+        controller.start_run()
+    assert [packet["cmd"] for packet in controller.driver.sent] == ["hello"]
+
+
+def test_older_lab_firmware_still_allows_primary_flow_path(app):
+    controller, clock = app
+    hello(controller, clock, **commissioned_flow_profile())
+    telemetry(controller, clock, hardware_verified=True, pressure_psi=1.0, flow_ml_min=10.0)
+    controller.load_recipe(Recipe(steps=[Step("CWF", valves=LAB_PUMP_VALVES, flow_target_ml_min=10)]))
+    controller.start_run()
+    assert controller.driver.sent[-1]["cmd"] == "load_recipe"
 
 
 def test_new_hello_metadata_is_sanitized_and_exposed_without_unlocking(app):
@@ -167,17 +237,21 @@ def test_old_firmware_without_diagnostics_keeps_existing_connection_behavior(app
     assert controller.local_fault is None
 
 
-def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(app):
+@pytest.mark.parametrize("profile_id,maximum,limit_error", [
+    (None, 50, "at most 50%"),
+    ("lab_rig_ads1115", 100, "between 0 and 100"),
+])
+def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(app, profile_id, maximum, limit_error):
     controller, clock = app
     valves = [True, False, True, False, False, False, False]
-    profile = {"max_percent": 50, "valves": valves}
-    hello(controller, clock, hardware_verified=True, manual_pump_profile=profile)
+    profile = {"max_percent": maximum, "valves": valves}
+    hello(controller, clock, hardware_verified=True, manual_pump_profile=profile, profile_id=profile_id)
     telemetry(controller, clock, hardware_verified=True, pressure_psi=0)
     assert controller.snapshot["manual_pump_profile"] == profile
     assert not controller.recipe.hardware_approved
 
-    with pytest.raises(ValueError, match="at most 50%"):
-        controller.set_manual(valves, 51)
+    with pytest.raises(ValueError, match=limit_error):
+        controller.set_manual(valves, maximum + 1)
     with pytest.raises(ValueError, match="V1 and V3"):
         controller.set_manual([False] * 7, 35)
 
@@ -193,11 +267,12 @@ def test_reviewed_manual_pump_profile_guards_takeover_without_recipe_approval(ap
         controller.set_manual(valves, 35)
 
     controller.snapshot["pressure_psi"] = 0
-    controller.set_manual(valves, 50)
+    controller.set_manual(valves, maximum)
     assert controller.driver.sent[-1]["cmd"] == "manual"
     assert controller.driver.sent[-1]["valves"] == valves
-    assert controller.driver.sent[-1]["pump_percent"] == 50
+    assert controller.driver.sent[-1]["pump_percent"] == maximum
     controller.disconnect_controller(request_stop=False)
+    assert controller.snapshot["profile_id"] is None
     assert controller.snapshot["manual_pump_profile"] is None
 
 
@@ -269,17 +344,18 @@ def test_startup_phase_does_not_override_valid_overpressure(app):
     assert controller.local_fault == "Desktop pressure limit exceeded"
 
 
-@pytest.mark.parametrize("verified,maximum,valves", [
-    (False, 50, [True, False, True, False, False, False, False]),
-    (True, 51, [True, False, True, False, False, False, False]),
-    (True, True, [True, False, True, False, False, False, False]),
-    (True, float("nan"), [True, False, True, False, False, False, False]),
-    (True, 50, [1, False, True, False, False, False, False]),
-    (True, 50, [True, False, True, False, False, False, True]),
+@pytest.mark.parametrize("verified,profile_id,maximum,valves", [
+    (False, None, 50, [True, False, True, False, False, False, False]),
+    (True, None, 51, [True, False, True, False, False, False, False]),
+    (True, None, True, [True, False, True, False, False, False, False]),
+    (True, None, float("nan"), [True, False, True, False, False, False, False]),
+    (True, None, 50, [1, False, True, False, False, False, False]),
+    (True, None, 50, [True, False, True, False, False, False, True]),
+    (True, "lab_rig_ads1115", 101, [True, False, True, False, False, False, False]),
 ])
-def test_unverified_or_invalid_manual_pump_profile_cannot_bypass_recipe(app, verified, maximum, valves):
+def test_unverified_or_invalid_manual_pump_profile_cannot_bypass_recipe(app, verified, profile_id, maximum, valves):
     controller, clock = app
-    hello(controller, clock, hardware_verified=verified,
+    hello(controller, clock, hardware_verified=verified, profile_id=profile_id,
           manual_pump_profile={"max_percent": maximum, "valves": valves})
     telemetry(controller, clock, hardware_verified=verified, pressure_psi=0)
     assert controller.snapshot["manual_pump_profile"] is None

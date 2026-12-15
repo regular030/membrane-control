@@ -471,6 +471,7 @@ void test_lab_profile_reads_pressure_on_A0_with_calibration_and_cutoff_unchanged
   TEST_ASSERT_EQUAL(12, config.shiftLatchPin);
   TEST_ASSERT_EQUAL(5, config.shiftOePin);
   TEST_ASSERT_EQUAL_DOUBLE(80, config.pressureLimitPsi);
+  TEST_ASSERT_EQUAL_DOUBLE(100, config.pumpLimits.maxPercent);
   const auto nearZero = calibratedReading(config.pressure, -0.006, 100);
   TEST_ASSERT_TRUE(nearZero.valid);
   TEST_ASSERT_EQUAL_DOUBLE(0, nearZero.value);
@@ -499,6 +500,51 @@ void test_lab_profile_reads_pressure_on_A0_with_calibration_and_cutoff_unchanged
   TEST_ASSERT_EQUAL_DOUBLE(5, hardware.measurements().pumpFeedback.value);
   for (const auto& bytes : Wire.writes)
     if (bytes.size() == 3 && bytes[0] == 1) TEST_ASSERT_FALSE(bytes[1] == 0xF3);
+}
+
+void test_lab_ads_flow_zero_floor_preserves_raw_voltage_and_keeps_other_inputs_strict() {
+  const auto config = compiledBoardConfig();
+  TEST_ASSERT_NULL(validateBoardConfig(config));
+  TEST_ASSERT_FALSE(calibrationValid(config.flow));
+  auto uncommissioned = config;
+  uncommissioned.extendedFlowZeroRangeVerified = false;
+  TEST_ASSERT_NOT_NULL(validateBoardConfig(uncommissioned));
+  auto overwidePressure = config;
+  overwidePressure.pressure.adsZeroToleranceVolts = 0.100;
+  TEST_ASSERT_NOT_NULL(validateBoardConfig(overwidePressure));
+  TEST_ASSERT_FALSE(calibratedReading(config, config.pressure, -0.006125, 100).valid);
+  TEST_ASSERT_FALSE(calibratedReading(config, config.pumpFeedback, -0.006875, 100).valid);
+  for (double volts : {-0.099, -0.006875}) {
+    const auto flow = calibratedReading(config, config.flow, volts, 100);
+    TEST_ASSERT_TRUE(flow.valid);
+    TEST_ASSERT_EQUAL_DOUBLE(0, flow.value);
+  }
+
+  Wire.adsAddress = 0x48;
+  Wire.adsConversions[0] = 8;
+  Wire.adsConversions[1] = static_cast<uint16_t>(-800);
+  Wire.adsConversions[2] = 0;
+  Hardware hardware(config, false);
+  TEST_ASSERT_TRUE(hardware.begin());
+  for (uint32_t now = 100; now <= 230; now += 10) hardware.sample(now);
+  TEST_ASSERT_EQUAL_STRING("reading_received", hardware.sensorStatus(1, 230));
+  TEST_ASSERT_TRUE(hardware.measurements().flow.fresh(230, config.sensorMaxAgeMs));
+  TEST_ASSERT_EQUAL_DOUBLE(0, hardware.measurements().flow.value);
+  TEST_ASSERT_TRUE(hardware.flowAdcVolts(230).has_value());
+  TEST_ASSERT_EQUAL_DOUBLE(-0.100, *hardware.flowAdcVolts(230));
+
+  Wire.adsConversions[1] = static_cast<uint16_t>(-801);
+  for (uint32_t now = 240; now <= 330; now += 10) hardware.sample(now);
+  TEST_ASSERT_EQUAL_STRING("out_of_range", hardware.sensorStatus(1, 330));
+  TEST_ASSERT_FALSE(hardware.measurements().flow.valid);
+  TEST_ASSERT_TRUE(hardware.flowAdcVolts(330).has_value());
+  TEST_ASSERT_DOUBLE_WITHIN(0.00000001, -0.100125, *hardware.flowAdcVolts(330));
+
+  Wire.adsConversions[1] = 2931;
+  for (uint32_t now = 340; now <= 430; now += 10) hardware.sample(now);
+  TEST_ASSERT_EQUAL_STRING("reading_received", hardware.sensorStatus(1, 430));
+  TEST_ASSERT_DOUBLE_WITHIN(0.00000001, 36.6375, hardware.measurements().flow.value);
+  TEST_ASSERT_EQUAL_STRING("stale", hardware.sensorStatus(1, 430 + config.sensorMaxAgeMs + 1));
 }
 
 void test_ads_zero_tolerance_is_explicit_bounded_and_cannot_change_native_inputs() {
@@ -754,6 +800,7 @@ int main() {
   RUN_TEST(test_real_zero_calibration_can_be_valid_without_claiming_sensor_connectivity);
   RUN_TEST(test_ads_zero_tolerance_preserves_certificate_and_80_psi_crossing);
   RUN_TEST(test_lab_profile_reads_pressure_on_A0_with_calibration_and_cutoff_unchanged);
+  RUN_TEST(test_lab_ads_flow_zero_floor_preserves_raw_voltage_and_keeps_other_inputs_strict);
   RUN_TEST(test_ads_zero_tolerance_is_explicit_bounded_and_cannot_change_native_inputs);
   RUN_TEST(test_ads_signed_raw_values_survive_zero_handling_and_expire);
   RUN_TEST(test_ads_zero_handling_never_preserves_values_after_read_failure_or_timeout);

@@ -27,7 +27,7 @@ try {
             try { $line = $serial.ReadLine().Trim() }
             catch [TimeoutException] { continue }
             if ($line -eq 'Bluetooth: pairing ready (120 seconds)') {
-                Write-Host 'In Windows, open Bluetooth & devices, choose Add device, then select MembraneControl-Bench.'
+                Write-Host 'In Windows, open Bluetooth & devices, choose Add device, then select MembraneControl-Rig (older controllers may show MembraneControl-Bench).'
             } elseif ($line -match '^Bluetooth pairing code: ([0-9]{6})$') {
                 $code = $Matches[1]
                 Write-Host "ESP32 pairing code: $code"

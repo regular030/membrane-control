@@ -3,6 +3,9 @@ from __future__ import annotations
 import copy
 from .models import Recipe, valve_states, number
 
+SIMULATED_FLOW_PER_PERCENT = 1.5
+SIMULATED_FLOW_SETTLE_S = 3.0
+
 
 class SequenceEngine:
     def __init__(self):
@@ -15,6 +18,19 @@ class SequenceEngine:
         self.remaining_s = 0.0
         self.valves = (False,) * 7
         self.pump_percent = 0.0
+        self.flow_settling = False
+
+    @staticmethod
+    def _settling_time(step):
+        return SIMULATED_FLOW_SETTLE_S if (step.flow_target_ml_min or 0) > 0 else 0.0
+
+    @property
+    def duration_s(self):
+        return self.cycle_duration_s * self.recipe.repeat
+
+    @property
+    def cycle_duration_s(self):
+        return sum(step.duration_s + self._settling_time(step) for step in self.recipe.steps)
 
     def load(self, recipe: Recipe):
         if self.state != "idle":
@@ -35,20 +51,25 @@ class SequenceEngine:
         if self.state != "running":
             return
         elapsed = max(0.0, now - self.started)
-        period = sum(s.duration_s for s in self.recipe.steps)
-        if elapsed >= self.recipe.duration_s:
+        period = self.cycle_duration_s
+        if elapsed >= period * self.recipe.repeat:
             self.stop()
             return
         self.cycle = int(elapsed // period) + 1
         offset = elapsed % period
         for i, step in enumerate(self.recipe.steps):
-            if offset < step.duration_s:
+            settling = self._settling_time(step)
+            duration = step.duration_s + settling
+            if offset < duration:
                 self.step_index = i
-                self.remaining_s = step.duration_s - offset
+                self.remaining_s = min(step.duration_s, duration - offset)
                 self.valves = step.valves
                 self.pump_percent = step.pump_percent
+                self.flow_settling = offset < settling
+                if step.flow_target_ml_min is not None and any(step.valves):
+                    self.pump_percent = step.flow_target_ml_min / SIMULATED_FLOW_PER_PERCENT
                 break
-            offset -= step.duration_s
+            offset -= duration
 
     def manual(self, valves, pump_percent):
         if self.state not in ("idle", "manual"):
@@ -62,6 +83,7 @@ class SequenceEngine:
     def stop(self):
         self.valves = (False,) * 7
         self.pump_percent = 0.0
+        self.flow_settling = False
         self.step_index = -1
         self.cycle = 0
         self.remaining_s = 0.0

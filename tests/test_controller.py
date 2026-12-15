@@ -171,6 +171,138 @@ def test_settings_and_custom_recipe_persist(app, tmp_path):
     assert json.loads((tmp_path / "settings.json").read_text())["membrane_area_m2"] == 0.02
 
 
+def test_project_presets_are_discovered_alongside_legacy_files(tmp_path):
+    data_dir = tmp_path / "operator"
+    presets_dir = tmp_path / "project" / "presets"
+    controller = AppController(data_dir, presets_dir=presets_dir)
+    try:
+        legacy_dir = data_dir / "presets"
+        legacy_dir.mkdir()
+        for name in ("Legacy recipe", "Shared recipe"):
+            legacy = Recipe(name=name, description="Legacy copy")
+            (legacy_dir / f"{name}.json").write_text(json.dumps(legacy.to_dict()), encoding="utf-8")
+        dropped = Recipe(name="Shared recipe", description="Project copy")
+        (presets_dir / "shared.json").write_text(json.dumps(dropped.to_dict()), encoding="utf-8")
+        (presets_dir / "broken.json").write_text("invalid JSON", encoding="utf-8")
+
+        found = controller.list_presets()
+        assert found["Shared recipe"].description == "Project copy"
+        assert found["Legacy recipe"].description == "Legacy copy"
+        assert "CWF demo" in found
+
+        local = Recipe(name="Local save")
+        controller.save_recipe(presets_dir / "local.json", local)
+        assert sorted(path.name for path in presets_dir.glob("*.json")) == ["broken.json", "local.json", "shared.json"]
+        assert "Local save" in controller.list_presets()
+
+        external = Recipe(name="Outside export")
+        controller.save_recipe(tmp_path / "outside.json", external)
+        assert "Outside export" in controller.list_presets()
+        assert (tmp_path / "outside.json").exists()
+    finally:
+        controller.close()
+
+
+class HardwareLink(Simulator):
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.sent = []
+        self.send_telemetry = True
+
+    def send(self, packet):
+        self.sent.append(packet)
+        super().send(packet)
+
+    def poll(self, now):
+        packets = super().poll(now)
+        return [dict(packet, hardware_verified=True, simulation=False)
+                for packet in packets if self.send_telemetry or packet["type"] != "telemetry"]
+
+
+@pytest.fixture
+def hardware_app(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr("membrane_control.controller.SerialTransport", lambda port: HardwareLink(clock))
+    controller = AppController(tmp_path, clock, simulation=False)
+    controller.connect_controller("TEST")
+    yield controller, clock
+    controller.close()
+
+
+def test_startup_preloads_last_applied_sequence_without_running(hardware_app, tmp_path):
+    controller, clock = hardware_app
+    recipe = Recipe(name="Last applied", steps=[Step("Hold", 5)], hardware_approved=True)
+    controller.load_recipe(recipe)
+    controller.close()
+
+    reopened = AppController(tmp_path, clock, simulation=False)
+    try:
+        reopened.connect_controller("TEST")
+        link = reopened.driver
+        link.send_telemetry = False
+        reopened.tick()
+        assert reopened.last_telemetry is None
+        assert link.engine.recipe is None
+
+        link.send_telemetry = True
+        reopened.tick()
+        assert link.engine.recipe.to_wire_dict() == recipe.to_wire_dict()
+        reopened.tick()
+        assert [packet["cmd"] for packet in link.sent].count("load_recipe") == 1
+        assert not any(packet["cmd"] == "start" for packet in link.sent)
+        assert reopened.snapshot["state"] == "idle"
+
+        edited = Recipe(name="Last applied", steps=[Step("Hold", 12)], hardware_approved=True)
+        reopened.load_recipe(edited)
+        reopened.tick()
+        reopened.tick()
+        assert link.engine.recipe.to_wire_dict() == edited.to_wire_dict()
+        assert link.engine.state == "idle"
+        reopened.connect_controller("TEST")
+        reopened.tick()
+        assert reopened.driver.engine.recipe.to_wire_dict() == edited.to_wire_dict()
+        assert reopened.driver.engine.state == "idle"
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("passive_reply", ["ack", "error", "timeout"])
+def test_passive_upload_reply_does_not_start_or_interrupt_explicit_run(hardware_app, passive_reply):
+    controller, clock = hardware_app
+    controller.tick()
+    link = controller.driver
+    passive = next(packet for packet in link.sent if packet["cmd"] == "load_recipe")
+    passive_ack = next(packet for packet in link.events if packet["id"] == passive["id"])
+    link.events.remove(passive_ack)
+
+    edited = Recipe(name="Run this edit", steps=[Step("Wait", 10)], hardware_approved=True)
+    controller.load_recipe(edited)
+    if passive_reply == "timeout":
+        clock.advance(1.5)
+        controller.tick()  # Keep telemetry fresh and leave the passive request pending.
+        clock.advance(1.5)
+    controller.start_run()
+    active = link.sent[-1]
+    active_ack = link.events.pop()
+    assert active["id"] != passive["id"]
+    if passive_reply == "ack":
+        link.events.append(passive_ack)
+    elif passive_reply == "error":
+        link.events.append(dict(passive_ack, type="error", ok=False, error="test rejection"))
+
+    controller.tick()
+    assert controller.local_fault is None
+    assert controller.start_phase == "loading"
+    assert not any(packet["cmd"] == "start" for packet in link.sent)
+    assert link.engine.recipe.to_wire_dict() == edited.to_wire_dict()
+
+    link.events.append(active_ack)
+    controller.tick()
+    assert link.sent[-1]["cmd"] == "start"
+    controller.tick()
+    assert controller.snapshot["state"] == "running"
+
+
 def test_local_pressure_limit_latches(app):
     controller, clock = app
     controller.update_settings({"max_pressure_psi": 1})
