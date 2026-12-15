@@ -938,7 +938,8 @@ class MainWindow(QMainWindow):
                     source = self.controller.preset_sources.get(name)
                     label = name + ("  |  custom" if source else "  |  built-in")
                     if self._presets[name].simulation_only:
-                        label = name.removesuffix(" demo") + "  |  demo template"
+                        label = (name + "  |  custom demo" if source
+                                 else name.removesuffix(" demo") + "  |  demo template")
                     self.preset_combo.addItem(label, name)
                     if source:
                         self.preset_combo.setItemData(self.preset_combo.count() - 1, str(source), Qt.ItemDataRole.ToolTipRole)
