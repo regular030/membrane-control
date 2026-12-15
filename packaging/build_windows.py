@@ -3,8 +3,7 @@
 Run on Windows after installing the project's development dependencies:
     python packaging/build_windows.py
 
-PyInstaller and PlatformIO must already be installed in the active Python
-environment. Firmware builds can download their pinned toolchain dependencies.
+The standalone operator app ships without firmware tools or test modules.
 No device driver is installed and no serial port is opened by this script.
 """
 
@@ -66,7 +65,7 @@ def write_checksums(paths: list[Path], destination: Path) -> None:
     destination.write_text("".join(lines), encoding="utf-8")
 
 
-def build(version: str, clean: bool = True, firmware_archive: Path | None = None) -> Path:
+def build(version: str, clean: bool = True) -> Path:
     if sys.platform != "win32" or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise RuntimeError("Build this Windows x64 executable on Windows x64 with 64-bit Python.")
     if sys.maxsize <= 2**32:
@@ -102,11 +101,14 @@ def build(version: str, clean: bool = True, firmware_archive: Path | None = None
         "--paths",
         str(ROOT / "desktop" / "src"),
         "--add-data",
-        f"{PACKAGE / 'resources'}:membrane_control/resources",
+        f"{PACKAGE / 'resources' / 'presets.json'}:membrane_control/resources",
         "--collect-data",
         "pyqtgraph",
         str(ROOT / "packaging" / "launcher.py"),
     ]
+    for module in ("__main__", "engine", "simulator", "balance_diagnostics", "relay_bench",
+                   "pump_voltage_test", "valve_test", "valve_setup", "valve_profile"):
+        command[4:4] = ["--exclude-module", "membrane_control." + module]
     if clean:
         command.insert(4, "--clean")
     # Resolve Qt's Windows ICU dependency from Windows, not unrelated tools
@@ -130,8 +132,8 @@ def build(version: str, clean: bool = True, firmware_archive: Path | None = None
         "platform": "windows-x64",
         "build_utc": datetime.now(timezone.utc).isoformat(),
         "python": platform.python_version(),
-        "prototype": True,
-        "hardware_commissioned": False,
+        "channel": "stable",
+        "controller_mode": "physical",
         "dependencies": {
             name: importlib.metadata.version(name)
             for name in ("PyInstaller", "PySide6", "pyqtgraph", "pyserial", "numpy")
@@ -145,22 +147,9 @@ def build(version: str, clean: bool = True, firmware_archive: Path | None = None
         archive.write(manifest_path, "BUILD-INFO.json")
         for source, name in (
             (ROOT / "packaging" / "PORTABLE-README.txt", "READ-ME-FIRST.txt"),
-            (ROOT / "docs" / "START-HERE.md", "START-HERE.md"),
-            (ROOT / "docs" / "installation.md", "installation.md"),
             (ROOT / "docs" / "operator-guide.md", "operator-guide.md"),
-            (ROOT / "docs" / "full-firmware.md", "full-firmware.md"),
-            (ROOT / "docs" / "valve-test.md", "valve-test.md"),
-            (ROOT / "docs" / "flow-sensor-troubleshooting.md", "flow-sensor-troubleshooting.md"),
-            (ROOT / "docs" / "normal-valves.md", "normal-valves.md"),
-            (ROOT / "docs" / "scale-connection.md", "scale-connection.md"),
-            (ROOT / "docs" / "serial-recovery.md", "serial-recovery.md"),
-            (ROOT / "docs" / "pwm-converter-setup.md", "pwm-converter-setup.md"),
-            (ROOT / "hardware" / "procurement.md", "parts-and-ordering.md"),
-            (ROOT / "hardware" / "pump-interface.md", "pump-interface.md"),
         ):
             archive.write(source, name)
-        if firmware_archive is not None:
-            archive.write(firmware_archive, firmware_archive.name)
     write_checksums([released_exe, archive_path, manifest_path], release_dir / "SHA256SUMS.txt")
     print(f"Release executable: {released_exe}")
     print(f"Portable ZIP: {archive_path}")
@@ -175,11 +164,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         version = validate_version(args.version or package_version())
-        from build_firmware import build_firmware
-        firmware_archive = build_firmware(version)
-        executable = build(version, clean=not args.incremental, firmware_archive=firmware_archive)
+        executable = build(version, clean=not args.incremental)
         from build_setup import build_setup
-        build_setup(version, executable, firmware_archive=firmware_archive)
+        build_setup(version, executable)
     except (ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"Build failed: {exc}", file=sys.stderr)
         return 1

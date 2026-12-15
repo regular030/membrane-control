@@ -20,7 +20,7 @@ from .esp32_link_log import Esp32LinkLog
 from .models import Recipe, number, valve_states
 from .recipes import built_in_recipes, read_recipe, read_recipes, write_recipe
 from .storage import RunStore
-from .transport import SerialTransport, Simulator, close_transport
+from .transport import SerialTransport, close_transport
 
 DEFAULT_SETTINGS = {"membrane_area_m2": 0.01, "density_g_ml": 1.0,
                     "record_interval_s": 1.0, "require_balance": False,
@@ -100,6 +100,8 @@ def _pump_motion_fields(packet):
 
 
 class AppController:
+    live_only = False
+
     def __init__(self, data_dir, clock=time.monotonic, *, simulation=True, presets_dir=None,
                  extra_presets_dirs=()):
         self.clock = clock
@@ -124,12 +126,12 @@ class AppController:
                 self.settings = self._checked_settings({**self.settings, **loaded})
             except (ValueError, TypeError, OSError, RecursionError):
                 self.log.append("Saved settings could not be read; using documented defaults")
-        self.presets = built_in_recipes()
+        self.presets = built_in_recipes(live_only=self.live_only)
         self.active_recipe_path = self.data_dir / "active-sequence.json"
         default_recipe = next(iter(self.presets.values()))
         if not simulation:
             # Discovery alone must not change which sequence is sent on connection.
-            default_recipe = self.list_presets(include_extra=False).get("CWF water test", default_recipe)
+            default_recipe = self.list_presets(include_extra=False).get("Clean water flux (CWF)", default_recipe)
             if self.active_recipe_path.is_file():
                 try:
                     previous_recipe = read_recipe(self.active_recipe_path)
@@ -289,7 +291,8 @@ class AppController:
             loaded += len(records)
             for _, path, programs in sorted(records, reverse=True):
                 for recipe in programs:
-                    versions.setdefault(recipe.name, []).append((recipe, path))
+                    if not (self.live_only and recipe.simulation_only):
+                        versions.setdefault(recipe.name, []).append((recipe, path))
         for name, recipe in self.presets.items():
             versions[name].append((copy.deepcopy(recipe), None))
 
@@ -316,6 +319,8 @@ class AppController:
         return recipes
 
     def load_recipe(self, recipe):
+        if self.live_only and recipe.simulation_only:
+            raise ValueError("This archived program is restricted to simulated equipment.")
         if self._active():
             raise ValueError("Stop before changing a sequence")
         recipe.validate()
@@ -382,6 +387,8 @@ class AppController:
         self._log("Settings saved")
 
     def set_simulation(self, enabled):
+        if enabled and self.live_only:
+            raise ValueError("The operator app requires a physical controller.")
         if self._active():
             raise ValueError("Stop before switching connection modes")
         self.disconnect_controller()
@@ -392,6 +399,7 @@ class AppController:
         self.local_fault = None
         self.snapshot["fault"] = None
         if enabled:
+            from .transport import Simulator
             self.driver = Simulator(self.clock)
             self.connect_started = self.clock()
             self._request("hello")
@@ -1123,6 +1131,12 @@ class AppController:
                 return
             self._esp32_event("request_acknowledged", **reply_details)
             if command == "hello":
+                if self.live_only and (packet.get("device") != "basu-membrane-control"
+                                       or packet.get("simulation") is not False):
+                    self.disconnect_controller(request_stop=False)
+                    self.snapshot["controller_status"] = "Connect a physical Membrane Control controller."
+                    self._log(self.snapshot["controller_status"])
+                    return
                 if packet.get("device") == "membrane-valve-test":
                     self._esp32_event("alternate_firmware", firmware="membrane-valve-test")
                     self.disconnect_controller(request_stop=False)

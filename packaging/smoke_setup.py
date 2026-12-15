@@ -1,4 +1,5 @@
 """Check the real setup EXE without installing tools, downloading or opening USB."""
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,9 +18,12 @@ def main():
             raise RuntimeError("Setup plan failed:\n" + result.stdout + result.stderr)
         if target.exists():
             raise RuntimeError("Setup plan unexpectedly created the installation folder.")
-        if package_version() not in result.stdout or "3.14.10" not in result.stdout:
-            raise RuntimeError("Setup plan omitted its app/Python version.\n" + result.stdout)
-        print("Setup EXE plan passed: verified bundled payload; no installation or USB access.")
+        plan = json.loads(result.stdout)
+        if (plan["version"] != package_version() or plan["flashes_board"] or plan["installs_drivers"]
+                or plan["firmware_targets"] or plan["installs_build_tools"]
+                or plan["shortcuts"] != ["Membrane Control", "Pair Bluetooth controller", "USB driver help"]):
+            raise RuntimeError("Unexpected operator setup plan.\n" + result.stdout)
+        print("Setup verified the app and connection helpers without installation or USB access.")
 
 
 if __name__ == "__main__":

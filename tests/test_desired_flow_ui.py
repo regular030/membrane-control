@@ -163,7 +163,7 @@ def test_estimated_manual_flow_stages_command_until_start(screen):
 def test_legacy_powered_step_requires_a_flow_target(screen):
     window, controller, _ = screen
     from copy import deepcopy
-    recipe = deepcopy(controller.presets["CWF water test"])
+    recipe = deepcopy(controller.presets["Clean water flux (CWF)"])
     recipe.steps[1].flow_target_ml_min = None
     recipe.steps[1].pump_percent = 25
     window._populate_recipe(recipe)
@@ -216,7 +216,7 @@ def test_commissioned_cwf_preset_starts_without_review_checkbox(screen):
     window, controller, now = screen
     controller.set_simulation(False)
     from copy import deepcopy
-    recipe = deepcopy(controller.presets["CWF water test"])
+    recipe = deepcopy(controller.presets["Clean water flux (CWF)"])
     recipe.hardware_approved = False
     window._populate_recipe(recipe)
     controller.device.update(flow_control=True, commissioned_flow_sequences=True)

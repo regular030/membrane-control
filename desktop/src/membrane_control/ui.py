@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import sys
 import logging
 import os
 from pathlib import Path
@@ -34,11 +35,14 @@ from .device_status import (
     MANUAL_VALVE_BITS, MANUAL_VALVE_IDS, checked_manual_pump_profile, checked_pressure_startup,
     device_statuses,
 )
-from .pump_voltage_test import PumpVoltageTestWindow
 from .zoom import NativeZoom
-from .relay_bench import RelayBenchDialog
 from .sensor_setup import SensorSetupDialog, observed_zero_baseline, sensor_display_estimate
-from .valve_test import ValveTestDialog
+
+
+if not getattr(sys, "frozen", False):
+    from .pump_voltage_test import PumpVoltageTestWindow
+    from .relay_bench import RelayBenchDialog
+    from .valve_test import ValveTestDialog
 
 
 LAB_BALANCE_PORT = "COM6"
@@ -301,7 +305,7 @@ class MainWindow(QMainWindow):
         self.balance_badge = _label("Balance: disconnected", "muted")
         self.controller_badge.hide()
         self.balance_badge.hide()
-        self.run_summary = _label("No run active. Load a demo template or edit a custom sequence.", "muted", True)
+        self.run_summary = _label("No run active. Select a saved program or open the Sequence editor.", "muted", True)
         self.run_summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(self.run_summary, 1)
         outer.addLayout(controls)
@@ -657,7 +661,7 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 15, 18, 15)
-        layout.addWidget(_label("The app finds the paired MembraneControl-Rig Bluetooth port and connects to the scale on COM6 at startup. The rig controller reads all three ADS1115 sensors. Windows assigns its Bluetooth COM number.", "muted", True))
+        layout.addWidget(_label("The app finds the paired MembraneControl-Rig Bluetooth port. Select the scale port (usually COM6) and choose Connect when needed. The rig controller reads all three ADS1115 sensors. Windows assigns its Bluetooth COM number.", "muted", True))
         devices = QHBoxLayout()
         controller_box = QGroupBox("ESP32 controller")
         cform = QFormLayout(controller_box)
@@ -682,23 +686,24 @@ class MainWindow(QMainWindow):
         self.bluetooth_pair_button = _button("Pair MembraneControl-Rig over USB", self._open_bluetooth_pairing)
         self.bluetooth_pair_button.setToolTip("Use the new rig's wired USB port to compare and confirm its Bluetooth code locally.")
         cform.addRow(self.bluetooth_pair_button)
-        self.sensor_test_button = _button("Read sensor inputs", self._read_sensor_inputs)
         self.connections_sensor_setup_button = _button("Sensor setup", self._open_sensor_setup)
         cform.addRow(self.connections_sensor_setup_button)
-        self.sensor_test_button.setToolTip("Read the protected ESP32 input voltages with valves and pump stopped.")
-        cform.addRow(self.sensor_test_button)
-        self.sensor_test_detail = _label("", "muted", True)
-        cform.addRow(self.sensor_test_detail)
-        self.relay_bench_button = _button("1. Bare relay board test", self._open_relay_bench)
-        self.relay_bench_button.setToolTip("Separate tool for real relays on a bare board with every contact load disconnected.")
-        cform.addRow(self.relay_bench_button)
-        self.valve_test_button = _button("2. Legacy valve pulse test", self._open_valve_test)
-        self.valve_test_button.setToolTip("Older separate pulse-test firmware. For this six-valve rig, use the normal Dashboard toggles instead.")
-        cform.addRow(self.valve_test_button)
-        self.pump_test_button = _button("Open-bucket pump test", self._open_pump_test)
-        self.pump_test_button.setToolTip("Use the dedicated open-bucket firmware over the ESP32’s wired USB connection.")
-        cform.addRow(self.pump_test_button)
-        cform.addRow(_label("Installed: V1–V5 and V7; bits 0,1,2,3,5,6. No V6. Normal Dashboard toggles work without sensors; the separate tests below are optional.", "muted", True))
+        if not self.controller.live_only:
+            self.sensor_test_button = _button("Read sensor inputs", self._read_sensor_inputs)
+            self.sensor_test_button.setToolTip("Read the protected ESP32 input voltages with valves and pump stopped.")
+            cform.addRow(self.sensor_test_button)
+            self.sensor_test_detail = _label("", "muted", True)
+            cform.addRow(self.sensor_test_detail)
+            self.relay_bench_button = _button("1. Bare relay board test", self._open_relay_bench)
+            self.relay_bench_button.setToolTip("Separate tool for real relays on a bare board with every contact load disconnected.")
+            cform.addRow(self.relay_bench_button)
+            self.valve_test_button = _button("2. Legacy valve pulse test", self._open_valve_test)
+            self.valve_test_button.setToolTip("Older separate pulse-test firmware. For this six-valve rig, use the normal Dashboard toggles instead.")
+            cform.addRow(self.valve_test_button)
+            self.pump_test_button = _button("Open-bucket pump test", self._open_pump_test)
+            self.pump_test_button.setToolTip("Use the dedicated open-bucket firmware over the ESP32’s wired USB connection.")
+            cform.addRow(self.pump_test_button)
+        cform.addRow(_label("Installed valves are V1 to V5 and V7. Use the Dashboard for manual controls.", "muted", True))
         devices.addWidget(controller_box)
         balance_box = QGroupBox("Balance")
         bform = QFormLayout(balance_box)
@@ -727,9 +732,10 @@ class MainWindow(QMainWindow):
         bform.addRow(brow)
         balance_tools = QHBoxLayout()
         self.balance_request = _button('Request reading', self._request_balance_reading)
-        self.balance_diagnostics = _button('Test scale / raw data', self._open_balance_diagnostics)
         balance_tools.addWidget(self.balance_request)
-        balance_tools.addWidget(self.balance_diagnostics)
+        if not self.controller.live_only:
+            self.balance_diagnostics = _button('Test scale / raw data', self._open_balance_diagnostics)
+            balance_tools.addWidget(self.balance_diagnostics)
         bform.addRow(balance_tools)
         self.balance_detail = _label("No balance connected", "muted", True)
         bform.addRow(self.balance_detail)
@@ -844,13 +850,6 @@ class MainWindow(QMainWindow):
         actions.addStretch()
         steps.addLayout(actions)
         layout.addWidget(practice)
-        modes = QGroupBox("What the three modes mean")
-        mode_layout = QVBoxLayout(modes)
-        for text in ("Computer simulation: start the app with --demo for generated readings without the rig.",
-                     "Connected board test, also called dry run: a connected ESP32 generates test readings. Its test program keeps the valves and pump off. A connected scale may still provide real weights.",
-                     "Real equipment requires commissioned firmware, live sensor readings, and a scale reading when the sequence calls for one."):
-            mode_layout.addWidget(_label(text, "", True))
-        layout.addWidget(modes)
         equipment = QGroupBox("When you are ready to connect the rig")
         equipment_layout = QVBoxLayout(equipment)
         equipment_layout.addWidget(_label("Pair MembraneControl-Rig in Windows, then open Connections and settings. The app finds its outgoing Bluetooth port automatically and uses COM6 for the scale. The Dashboard shows which ADS1115 input each sensor uses. ADS1115 uses SDA GPIO22 and SCL GPIO21. The scale baud rate must match the setting on the scale.", "", True))
@@ -1230,6 +1229,10 @@ class MainWindow(QMainWindow):
             return
         def load():
             programs = read_recipes(path)
+            if self.controller.live_only:
+                programs = [p for p in programs if not p.simulation_only]
+                if not programs:
+                    raise ValueError("This file contains no programs for physical equipment.")
             recipe = programs[0]
             if len(programs) > 1:
                 choices = [f"{i}. {item.name}" for i, item in enumerate(programs, 1)]
@@ -1451,6 +1454,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Connection diagnostics copied. Paste them into a text file or troubleshooting message.", 6000)
 
     def _read_sensor_inputs(self):
+        if self.controller.live_only:
+            return
         self._action(self.controller.read_sensor_inputs, "Requested a sensor voltage check")
 
     def _open_sensor_setup(self):
@@ -1498,6 +1503,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Select a balance serial port first", 6000)
 
     def _open_balance_diagnostics(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started or self._balance_diagnostics_dialog is not None:
             return
         if self.controller._active():
@@ -1546,6 +1553,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_relay_bench(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started:
             return
         if self._relay_bench_dialog is not None:
@@ -1600,6 +1609,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_valve_test(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started:
             return
         if self._relay_bench_dialog is not None or self._valve_test_dialog is not None:
@@ -1650,6 +1661,8 @@ class MainWindow(QMainWindow):
                     pass
 
     def _open_pump_test(self):
+        if self.controller.live_only:
+            return
         if self._shutdown_started or self.controller.simulation or self.controller._active():
             return
         if any(dialog is not None for dialog in (self._relay_bench_dialog, self._valve_test_dialog,
@@ -2073,21 +2086,22 @@ class MainWindow(QMainWindow):
             self.controller_detail.setText(str(snap.get("controller_status") or "No responding controller"))
             self.balance_detail.setText(str(snap.get("balance_status") or "No valid balance data"))
             sensor_test_available = connected and not simulation and snap.get("sensor_test_available") is True
-            self.sensor_test_button.setVisible(sensor_test_available)
-            self.sensor_test_button.setEnabled(
-                sensor_test_available and fresh and not operating and not fault and state == "idle"
-                and not self.controller.sensor_test_pending)
-            self.sensor_test_detail.setVisible(sensor_test_available)
-            pin_mv = snap.get("sensor_test_voltages", {})
-            sensor_note = snap.get("sensor_test_status") or "Reads the voltages after the dividers."
-            if self.controller.sensor_test_pending:
-                sensor_note = "Reading sensor inputs…"
-            if pin_mv:
-                sensor_note = (
-                    f"Last check in mV · Pressure IO34 {pin_mv['pressure']} · "
-                    f"Flow SVP {pin_mv['flow']} · Pump feedback SVN {pin_mv['pump_feedback']}"
-                )
-            self.sensor_test_detail.setText(sensor_note)
+            if not self.controller.live_only:
+                self.sensor_test_button.setVisible(sensor_test_available)
+                self.sensor_test_button.setEnabled(
+                    sensor_test_available and fresh and not operating and not fault and state == "idle"
+                    and not self.controller.sensor_test_pending)
+                self.sensor_test_detail.setVisible(sensor_test_available)
+                pin_mv = snap.get("sensor_test_voltages", {})
+                sensor_note = snap.get("sensor_test_status") or "Reads the voltages after the dividers."
+                if self.controller.sensor_test_pending:
+                    sensor_note = "Reading sensor inputs…"
+                if pin_mv:
+                    sensor_note = (
+                        f"Last check in mV · Pressure IO34 {pin_mv['pressure']} · "
+                        f"Flow SVP {pin_mv['flow']} · Pump feedback SVN {pin_mv['pump_feedback']}"
+                    )
+                self.sensor_test_detail.setText(sensor_note)
             live_mv = snap.get("live_sensor_voltages", {}) if sensor_test_available and fresh else {}
             sensor_setup = self._sensor_setup_dialog
             if sensor_setup is not None:
@@ -2219,9 +2233,10 @@ class MainWindow(QMainWindow):
             self.hardware_status.setText(hardware_text)
             self.controller_connect.setEnabled(not operating and not desktop_simulation)
             self.bluetooth_pair_button.setEnabled(not operating and not desktop_simulation)
-            self.relay_bench_button.setEnabled(not operating and not desktop_simulation)
-            self.valve_test_button.setEnabled(not operating and not desktop_simulation)
-            self.pump_test_button.setEnabled(not operating and not desktop_simulation)
+            if not self.controller.live_only:
+                self.relay_bench_button.setEnabled(not operating and not desktop_simulation)
+                self.valve_test_button.setEnabled(not operating and not desktop_simulation)
+                self.pump_test_button.setEnabled(not operating and not desktop_simulation)
             self.sensorless_valve_button.setEnabled(not operating and not desktop_simulation)
             balance_in_use = self.controller.balance is not None or snap.get("balance_reconnecting", False)
             self.balance_connect.setEnabled(not operating and not balance_in_use and not desktop_simulation)
@@ -2230,7 +2245,8 @@ class MainWindow(QMainWindow):
                 not operating and (connected or controller_port_opening) and not desktop_simulation)
             self.balance_disconnect.setEnabled(not operating and balance_in_use and not desktop_simulation)
             self.balance_request.setEnabled(not desktop_simulation and self.controller.balance_port_open)
-            self.balance_diagnostics.setEnabled(not operating and not desktop_simulation)
+            if not self.controller.live_only:
+                self.balance_diagnostics.setEnabled(not operating and not desktop_simulation)
             current_run_id = snap.get("run_id")
             if self._last_run_id is not None and current_run_id is None:
                 self._refresh_history()

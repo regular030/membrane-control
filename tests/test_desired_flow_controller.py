@@ -34,7 +34,7 @@ def sequence(target=125.5):
 def test_commissioned_flow_sequence_needs_live_sensor_but_no_review(app, monkeypatch):
     controller, clock = app
     controller.set_simulation(False)
-    recipe = copy.deepcopy(controller.presets["CWF water test"])
+    recipe = copy.deepcopy(controller.presets["Clean water flux (CWF)"])
     recipe.hardware_approved = False
     controller.load_recipe(recipe)
     controller.device.update(flow_control=True, commissioned_flow_sequences=True)

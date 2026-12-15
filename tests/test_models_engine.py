@@ -37,7 +37,7 @@ def test_recipe_validation_and_json_round_trip(tmp_path):
 
 def test_demo_presets_are_unapproved_and_valid():
     presets = built_in_recipes()
-    water_test = presets.pop("CWF water test")
+    water_test = presets.pop("Clean water flux (CWF)")
     water_test.validate()
     assert water_test.hardware_approved
     assert water_test.flow_only and not water_test.simulation_only

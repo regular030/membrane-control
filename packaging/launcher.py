@@ -11,7 +11,7 @@ from pathlib import Path
 def launch() -> int:
     """Start the app and preserve otherwise invisible windowed-launch errors."""
     try:
-        from membrane_control.__main__ import main
+        from membrane_control.release import main
 
         return int(main() or 0)
     except Exception:
